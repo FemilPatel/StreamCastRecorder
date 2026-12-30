@@ -172,6 +172,7 @@ class GlCompositor(
      */
     fun recreateCameraSurface(width: Int, height: Int): Pair<SurfaceTexture, Surface> {
         eglCore.makeCurrent(eglSurface)
+        hasCameraFrame = false
         runCatching { cameraSurfaceTexture.setOnFrameAvailableListener(null) }
         runCatching { cameraSurface.release() }
         runCatching { cameraSurfaceTexture.release() }
@@ -195,10 +196,9 @@ class GlCompositor(
 
     private fun consumePendingFrames() {
         var screenCount = screenPendingCount.getAndSet(0)
-        if (screenCount > 0 || hasScreenFrame) {
+        if (screenCount > 0) {
             runCatching {
-                val updates = screenCount.coerceAtLeast(1)
-                repeat(updates) {
+                while (screenCount-- > 0) {
                     screenSurfaceTexture.updateTexImage()
                 }
                 screenSurfaceTexture.getTransformMatrix(screenMatrix)
@@ -208,23 +208,19 @@ class GlCompositor(
             }
         }
         var cameraCount = cameraPendingCount.getAndSet(0)
-        if (cameraCount > 0 || hasCameraFrame) {
+        if (cameraCount > 0) {
             runCatching {
-                val updates = cameraCount.coerceAtLeast(1)
-                repeat(updates) {
+                while (cameraCount-- > 0) {
                     cameraSurfaceTexture.updateTexImage()
                 }
                 cameraSurfaceTexture.getTransformMatrix(cameraMatrix)
+                hasCameraFrame = true
                 val ts = cameraSurfaceTexture.timestamp
                 if (ts != 0L && ts != lastCameraTextureTs) {
                     lastCameraTextureTs = ts
-                    lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
                 }
-                if (cameraCount > 0 && !hasCameraFrame) {
-                    hasCameraFrame = true
-                    lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
-                }
-                if (hasCameraFrame && !loggedCameraMatrixOnce) {
+                lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
+                if (!loggedCameraMatrixOnce) {
                     loggedCameraMatrixOnce = true
                     Log.i(
                         TAG,

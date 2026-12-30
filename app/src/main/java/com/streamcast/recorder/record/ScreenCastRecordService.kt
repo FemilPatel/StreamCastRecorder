@@ -394,7 +394,7 @@ class ScreenCastRecordService : Service() {
                 if (isRecording.get() && !isStopping.get()) {
                     signalRecordingActive()
                 }
-            }, 1200L)
+            }, 2000L)
         } else {
             signalRecordingActive()
         }
