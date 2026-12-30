@@ -223,6 +223,10 @@ class FrameLayoutEditorView @JvmOverloads constructor(
                         append("\n")
                         append(banner?.subtitle)
                     }
+                    if (!banner?.imageUri.isNullOrBlank()) {
+                        val isGif = banner?.imageUri?.lowercase()?.contains("gif") == true
+                        append(if (isGif) "\n[GIF Attached]" else "\n[Image Attached]")
+                    }
                 }
                 titleTextPaint.color = banner?.textColor ?: Color.WHITE
                 drawCenteredLabel(canvas, r, text, titleTextPaint)

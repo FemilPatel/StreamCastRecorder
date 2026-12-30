@@ -6,7 +6,9 @@ import com.streamcast.recorder.gl.GlCompositor
 import com.streamcast.recorder.model.NormalizedRect
 import com.streamcast.recorder.model.StreamLayoutConfig
 import com.streamcast.recorder.model.VideoOrientation
+import com.streamcast.recorder.util.BannerBitmapRenderer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -122,6 +124,21 @@ class StreamCastUnitTests {
                 assertTrue("Sample should stay well below hard clip", abs(sample) < 32767)
             }
         }
+    }
+
+    @Test
+    fun bannerMetrics_aspectRatioAndMimeValidation_formatAccurately() {
+        assertEquals("16 : 9 (Horizontal)", BannerBitmapRenderer.formatAspectRatio(1920, 1080))
+        assertEquals("1 : 1 (Square)", BannerBitmapRenderer.formatAspectRatio(500, 500))
+        assertEquals("1 : 3.14 (Vertical)", BannerBitmapRenderer.formatAspectRatio(179, 562))
+        assertEquals("7.65 : 1 (Horizontal)", BannerBitmapRenderer.formatAspectRatio(1101, 144))
+
+        assertTrue(BannerBitmapRenderer.isSupportedMime("image/png"))
+        assertTrue(BannerBitmapRenderer.isSupportedMime("image/jpeg"))
+        assertTrue(BannerBitmapRenderer.isSupportedMime("image/webp"))
+        assertTrue(BannerBitmapRenderer.isSupportedMime("image/gif"))
+        assertFalse(BannerBitmapRenderer.isSupportedMime("video/mp4"))
+        assertEquals("2.50 MB", BannerBitmapRenderer.formatFileSize(2621440L))
     }
 
     @Test

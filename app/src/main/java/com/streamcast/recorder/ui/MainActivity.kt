@@ -231,7 +231,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnEditBanner.setOnClickListener {
             if (selectedFrame != FrameType.BANNER_1 && selectedFrame != FrameType.BANNER_2) return@setOnClickListener
             val banner = currentConfig.banners[selectedFrame] ?: return@setOnClickListener
-            BannerEditorBottomSheet.newInstance(selectedFrame, banner)
+            val frameRect = currentConfig.frames[selectedFrame]?.rect
+            val recW = ((frameRect?.width ?: 0.5f) * currentConfig.outputWidth()).toInt().coerceAtLeast(64)
+            val recH = ((frameRect?.height ?: 0.2f) * currentConfig.outputHeight()).toInt().coerceAtLeast(64)
+            BannerEditorBottomSheet.newInstance(selectedFrame, banner, recW, recH)
                 .show(supportFragmentManager, "BannerEditor")
         }
 
