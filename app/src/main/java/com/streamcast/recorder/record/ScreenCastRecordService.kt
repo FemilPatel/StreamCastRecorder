@@ -110,6 +110,9 @@ class ScreenCastRecordService : Service() {
         getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     }
 
+    private val defaultDisplay: Display?
+        get() = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
@@ -204,7 +207,16 @@ class ScreenCastRecordService : Service() {
             if (layoutConfig.recordMic && hasMicPerm) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            startForeground(NOTIF_ID_RECORDING, notif, types)
+            try {
+                startForeground(NOTIF_ID_RECORDING, notif, types)
+            } catch (secEx: SecurityException) {
+                Log.w(TAG, "FGS type restricted ($types), retrying mediaProjection only", secEx)
+                startForeground(
+                    NOTIF_ID_RECORDING,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            }
         } else {
             startForeground(NOTIF_ID_RECORDING, notif)
         }
@@ -461,40 +473,44 @@ class ScreenCastRecordService : Service() {
         val aEncoder = audioEncoder ?: return
 
         audioThread = Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            val pcmBuf = ByteArray(2048)
-            record.startRecording()
+            runCatching {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                val pcmBuf = ByteArray(2048)
+                record.startRecording()
 
-            while (isRecording.get() && !isStopping.get()) {
-                val read = record.read(pcmBuf, 0, pcmBuf.size)
-                if (read > 0 && !isPaused.get()) {
+                while (isRecording.get() && !isStopping.get()) {
+                    val read = record.read(pcmBuf, 0, pcmBuf.size)
+                    if (read > 0 && !isPaused.get()) {
+                        val ptsUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
+                            .coerceAtLeast(0L)
+                        val inIdx = aEncoder.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = aEncoder.getInputBuffer(inIdx)
+                            inBuf?.clear()
+                            inBuf?.put(pcmBuf, 0, read)
+                            aEncoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                        }
+                    }
+                    drainAudioEncoder(endOfStream = false)
+                }
+
+                // Signal audio EOS
+                val eosIdx = aEncoder.dequeueInputBuffer(10_000)
+                if (eosIdx >= 0) {
                     val ptsUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
                         .coerceAtLeast(0L)
-                    val inIdx = aEncoder.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val inBuf = aEncoder.getInputBuffer(inIdx)
-                        inBuf?.clear()
-                        inBuf?.put(pcmBuf, 0, read)
-                        aEncoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
-                    }
+                    aEncoder.queueInputBuffer(
+                        eosIdx,
+                        0,
+                        0,
+                        ptsUs,
+                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                    )
                 }
-                drainAudioEncoder(endOfStream = false)
+                drainAudioEncoder(endOfStream = true)
+            }.onFailure { err ->
+                Log.e(TAG, "Audio capture loop error", err)
             }
-
-            // Signal audio EOS
-            val eosIdx = aEncoder.dequeueInputBuffer(10_000)
-            if (eosIdx >= 0) {
-                val ptsUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
-                    .coerceAtLeast(0L)
-                aEncoder.queueInputBuffer(
-                    eosIdx,
-                    0,
-                    0,
-                    ptsUs,
-                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                )
-            }
-            drainAudioEncoder(endOfStream = true)
             runCatching { record.stop() }
             runCatching { record.release() }
         }, "AudioCaptureThread").apply { start() }
@@ -721,6 +737,46 @@ class ScreenCastRecordService : Service() {
     private fun failAndStop(message: String) {
         isRecording.set(false)
         isStopping.set(false)
+
+        runCatching { displayManager.unregisterDisplayListener(displayListener) }
+        runCatching { frontCameraController?.stop() }
+        frontCameraController = null
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { mediaProjection?.unregisterCallback(projectionCallback) }
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+        runCatching { audioRecord?.stop() }
+        runCatching { audioRecord?.release() }
+        audioRecord = null
+        runCatching { videoEncoder?.stop() }
+        runCatching { videoEncoder?.release() }
+        videoEncoder = null
+        runCatching { audioEncoder?.stop() }
+        runCatching { audioEncoder?.release() }
+        audioEncoder = null
+        runCatching { glCompositor?.release() }
+        glCompositor = null
+        synchronized(muxerLock) {
+            if (muxerStarted) runCatching { mediaMuxer?.stop() }
+            runCatching { mediaMuxer?.release() }
+            mediaMuxer = null
+            muxerStarted = false
+            pendingSamples.clear()
+        }
+        runCatching { outputPfd?.close() }
+        outputPfd = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            outputUri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
+        } else {
+            outputFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        }
+        outputUri = null
+        outputFile = null
+        runCatching { glThread?.quitSafely() }
+        glThread = null
+        glHandler = null
+
         RecorderStateHolder.update {
             it.copy(state = RecordingState.IDLE, errorMessage = message)
         }
@@ -741,31 +797,44 @@ class ScreenCastRecordService : Service() {
     }
 
     private fun getCurrentScreenDimensions(): Triple<Int, Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val densityDpi = resources.displayMetrics.densityDpi
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val disp = defaultDisplay
+        val metrics = DisplayMetrics()
+        val densityDpi: Int
+        val rawW: Int
+        val rawH: Int
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && disp != null) {
+            val displayCtx = createDisplayContext(disp)
+            val wm = displayCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val bounds = wm.currentWindowMetrics.bounds
-            val w = makeEven(bounds.width().coerceAtMost(1920))
-            val h = makeEven(bounds.height().coerceAtMost(1920))
-            Triple(w, h, densityDpi)
-        } else {
-            val metrics = DisplayMetrics()
+            rawW = bounds.width()
+            rawH = bounds.height()
+            densityDpi = displayCtx.resources.displayMetrics.densityDpi
+        } else if (disp != null) {
             @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(metrics)
-            Triple(makeEven(metrics.widthPixels), makeEven(metrics.heightPixels), metrics.densityDpi)
+            disp.getRealMetrics(metrics)
+            rawW = metrics.widthPixels
+            rawH = metrics.heightPixels
+            densityDpi = metrics.densityDpi
+        } else {
+            val resMetrics = resources.displayMetrics
+            rawW = resMetrics.widthPixels
+            rawH = resMetrics.heightPixels
+            densityDpi = resMetrics.densityDpi
         }
+
+        // Preserve exact aspect ratio if screen exceeds 1920px on its long edge
+        val maxEdge = maxOf(rawW, rawH).coerceAtLeast(1)
+        val scale = if (maxEdge > 1920) 1920f / maxEdge else 1f
+        val w = makeEven((rawW * scale).toInt().coerceAtLeast(2))
+        val h = makeEven((rawH * scale).toInt().coerceAtLeast(2))
+        return Triple(w, h, densityDpi)
     }
 
     private fun makeEven(v: Int): Int = if (v % 2 == 0) v else v - 1
 
     private fun computeCameraRotation(sensorOrientation: Int): Int {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        @Suppress("DEPRECATION")
-        val surfaceRotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.rotation ?: wm.defaultDisplay.rotation
-        } else {
-            wm.defaultDisplay.rotation
-        }
+        val surfaceRotation = defaultDisplay?.rotation ?: Surface.ROTATION_0
         val displayDeg = when (surfaceRotation) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180

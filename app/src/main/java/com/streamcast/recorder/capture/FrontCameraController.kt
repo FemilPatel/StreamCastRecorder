@@ -38,53 +38,60 @@ class FrontCameraController(
         thread = HandlerThread("FrontCameraThread").apply { start() }
         handler = Handler(thread!!.looper)
 
-        val frontCameraId = findFrontCameraId()
-        if (frontCameraId == null) {
-            Log.w(TAG, "No front camera found on device")
-            return
-        }
+        runCatching {
+            val frontCameraId = findFrontCameraId()
+            if (frontCameraId == null) {
+                Log.w(TAG, "No front camera found on device")
+                return
+            }
 
-        val characteristics = cameraManager.getCameraCharacteristics(frontCameraId)
-        sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
-        val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val outputSizes = streamMap?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
-        val chosen = chooseOptimalSize(outputSizes)
-        targetSurfaceTexture.setDefaultBufferSize(chosen.width, chosen.height)
+            val characteristics = cameraManager.getCameraCharacteristics(frontCameraId)
+            sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+            val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val outputSizes = streamMap?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
+            val chosen = chooseOptimalSize(outputSizes)
+            targetSurfaceTexture.setDefaultBufferSize(chosen.width, chosen.height)
 
-        val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        val bestFpsRange = chooseFpsRange(fpsRanges, targetFps)
+            val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            val bestFpsRange = chooseFpsRange(fpsRanges, targetFps)
+            val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+            val supportsContinuousAf = afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
 
-        cameraManager.openCamera(
-            frontCameraId,
-            object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    if (isStopped) {
-                        camera.close()
-                        return
+            cameraManager.openCamera(
+                frontCameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        if (isStopped) {
+                            camera.close()
+                            return
+                        }
+                        cameraDevice = camera
+                        createSession(camera, chosen, bestFpsRange, supportsContinuousAf)
                     }
-                    cameraDevice = camera
-                    createSession(camera, chosen, bestFpsRange)
-                }
 
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
-                }
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close()
+                        cameraDevice = null
+                    }
 
-                override fun onError(camera: CameraDevice, error: Int) {
-                    Log.e(TAG, "Front camera error: $error")
-                    camera.close()
-                    cameraDevice = null
-                }
-            },
-            handler
-        )
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        Log.e(TAG, "Front camera error: $error")
+                        camera.close()
+                        cameraDevice = null
+                    }
+                },
+                handler
+            )
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to open front camera", err)
+        }
     }
 
     private fun createSession(
         camera: CameraDevice,
         size: Size,
-        fpsRange: Range<Int>?
+        fpsRange: Range<Int>?,
+        supportsContinuousAf: Boolean
     ) {
         runCatching {
             @Suppress("DEPRECATION")
@@ -96,19 +103,25 @@ class FrontCameraController(
                             session.close()
                             return
                         }
-                        captureSession = session
-                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(targetSurface)
-                            set(
-                                CaptureRequest.CONTROL_AF_MODE,
-                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                            )
-                            if (fpsRange != null) {
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                        runCatching {
+                            captureSession = session
+                            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(targetSurface)
+                                if (supportsContinuousAf) {
+                                    set(
+                                        CaptureRequest.CONTROL_AF_MODE,
+                                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                    )
+                                }
+                                if (fpsRange != null) {
+                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                                }
                             }
+                            session.setRepeatingRequest(request.build(), null, handler)
+                            onConfigured(size.width, size.height, sensorOrientation)
+                        }.onFailure { err ->
+                            Log.e(TAG, "Error configuring front camera callback", err)
                         }
-                        session.setRepeatingRequest(request.build(), null, handler)
-                        onConfigured(size.width, size.height, sensorOrientation)
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {

@@ -41,6 +41,7 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedFrame: FrameType = FrameType.SCREEN
     private var suppressChipCallback = false
+    private var pendingMinimizeOnStart = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -70,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             repository.saveConfig(currentConfig)
+            pendingMinimizeOnStart = currentConfig.minimizeOnStart
             val serviceIntent = Intent(this, ScreenCastRecordService::class.java).apply {
                 action = ScreenCastRecordService.ACTION_START
                 putExtra(ScreenCastRecordService.EXTRA_RESULT_CODE, result.resultCode)
@@ -77,9 +79,6 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenCastRecordService.EXTRA_LAYOUT_JSON, currentConfig.toJsonString())
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            if (currentConfig.minimizeOnStart) {
-                moveTaskToBack(true)
-            }
         } else {
             Toast.makeText(this, "Screen capture permission cancelled", Toast.LENGTH_SHORT).show()
         }
@@ -291,6 +290,11 @@ class MainActivity : AppCompatActivity() {
                                 ContextCompat.getColor(this@MainActivity, R.color.accent_blue)
                             )
                             binding.btnRecord.isEnabled = true
+
+                            if (pendingMinimizeOnStart && status.state == RecordingState.RECORDING) {
+                                pendingMinimizeOnStart = false
+                                moveTaskToBack(true)
+                            }
                         }
 
                         RecordingState.STOPPING -> {
@@ -300,6 +304,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     status.errorMessage?.let { err ->
+                        pendingMinimizeOnStart = false
                         Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
                         RecorderStateHolder.clearError()
                     }
