@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,6 +45,13 @@ class MainActivity : AppCompatActivity() {
     private var selectedFrame: FrameType = FrameType.SCREEN
     private var suppressChipCallback = false
     private var pendingMinimizeOnStart = false
+    private var skippedOverlayPrompt = false
+
+    private val overlayPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        launchScreenCaptureConsent()
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -406,6 +415,33 @@ class MainActivity : AppCompatActivity() {
 
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
+        } else {
+            checkOverlayAndLaunchCapture()
+        }
+    }
+
+    private fun checkOverlayAndLaunchCapture() {
+        val cameraVisible = currentConfig.frames[FrameType.CAMERA]?.visible == true
+        if (cameraVisible && !Settings.canDrawOverlays(this) && !skippedOverlayPrompt) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Keep Front Camera Active")
+                .setMessage(
+                    "Android stops background cameras after a few seconds when switching to games or other apps. " +
+                        "Allow 'Display over other apps' so StreamCast can keep your camera running invisibly " +
+                        "(nothing will appear on your screen)."
+                )
+                .setPositiveButton("Allow") { _, _ ->
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    overlayPermissionLauncher.launch(intent)
+                }
+                .setNegativeButton("Skip") { _, _ ->
+                    skippedOverlayPrompt = true
+                    launchScreenCaptureConsent()
+                }
+                .show()
         } else {
             launchScreenCaptureConsent()
         }

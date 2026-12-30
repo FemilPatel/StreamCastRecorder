@@ -24,7 +24,8 @@ class FrontCameraController(
     private val targetSurface: Surface,
     private val targetFps: Int,
     private val onConfigured: (width: Int, height: Int, sensorOrientation: Int) -> Unit,
-    private val onSessionActive: () -> Unit = {}
+    private val onSessionActive: () -> Unit = {},
+    private val onStatusChanged: (String) -> Unit = {}
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var thread: HandlerThread? = null
@@ -52,6 +53,16 @@ class FrontCameraController(
     private var supportsContinuousAf = false
     private var frontCameraId: String? = null
     private var notifiedSessionActive = false
+    private var availabilityRegistered = false
+
+    private val availabilityCallback = object : CameraManager.AvailabilityCallback() {
+        override fun onCameraAvailable(cameraId: String) {
+            if (!isStopped && cameraId == frontCameraId && cameraDevice == null && !isReopening) {
+                Log.i(TAG, "Front camera became available; reopening")
+                scheduleReconnect(immediate = true)
+            }
+        }
+    }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -59,10 +70,15 @@ class FrontCameraController(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            val wasRecovering = reconnectAttempts > 0
             lastCaptureTimeMs = SystemClock.elapsedRealtime()
             reconnectAttempts = 0
+            if (wasRecovering) {
+                onStatusChanged("Active")
+            }
             if (!notifiedSessionActive) {
                 notifiedSessionActive = true
+                onStatusChanged("Active")
                 onSessionActive()
             }
         }
@@ -79,6 +95,7 @@ class FrontCameraController(
         frontCameraId = id
         if (id == null) {
             Log.w(TAG, "No front camera found on device")
+            onStatusChanged("No front camera")
             onSessionActive()
             return
         }
@@ -99,9 +116,13 @@ class FrontCameraController(
             supportsContinuousAf =
                 afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
 
+            cameraManager.registerAvailabilityCallback(availabilityCallback, handler)
+            availabilityRegistered = true
+
             openCameraInternal()
         }.onFailure { err ->
             Log.e(TAG, "Failed to initialize front camera", err)
+            onStatusChanged("Init failed")
             onSessionActive()
         }
     }
@@ -129,6 +150,7 @@ class FrontCameraController(
 
                     override fun onDisconnected(camera: CameraDevice) {
                         Log.w(TAG, "Front camera disconnected; scheduling reconnect")
+                        onStatusChanged("Reconnecting...")
                         runCatching { camera.close() }
                         if (cameraDevice === camera) {
                             cameraDevice = null
@@ -139,6 +161,8 @@ class FrontCameraController(
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         Log.e(TAG, "Front camera error=$error; scheduling reconnect")
+                        val reason = if (error == ERROR_CAMERA_DISABLED) "Paused by OS" else "Reconnecting..."
+                        onStatusChanged(reason)
                         runCatching { camera.close() }
                         if (cameraDevice === camera) {
                             cameraDevice = null
@@ -151,6 +175,7 @@ class FrontCameraController(
             )
         }.onFailure { err ->
             Log.e(TAG, "openCameraInternal failed", err)
+            onStatusChanged("Waiting for camera...")
             isReopening = false
             scheduleReconnect()
         }
@@ -192,6 +217,7 @@ class FrontCameraController(
                                 }
                             session.setRepeatingRequest(request.build(), captureCallback, camHandler)
                             onConfigured(chosenSize.width, chosenSize.height, sensorOrientation)
+                            onStatusChanged("Active")
                             if (!notifiedSessionActive) {
                                 notifiedSessionActive = true
                                 onSessionActive()
@@ -204,6 +230,7 @@ class FrontCameraController(
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         Log.e(TAG, "Front camera capture session configuration failed")
+                        onStatusChanged("Reconnecting...")
                         scheduleReconnect()
                     }
 
@@ -230,26 +257,22 @@ class FrontCameraController(
             }
             return
         }
-        // If repeating captures haven't completed for > 3 seconds, reopen cleanly
         if (lastCaptureTimeMs > 0L && now - lastCaptureTimeMs > 3000L) {
             Log.w(TAG, "Front camera stalled (${now - lastCaptureTimeMs}ms since last frame); reopening")
+            onStatusChanged("Reconnecting...")
             scheduleReconnect()
         }
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(immediate: Boolean = false) {
         if (isStopped || isReopening) return
-        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            Log.w(TAG, "Reached max front camera reconnect attempts")
-            if (!notifiedSessionActive) {
-                notifiedSessionActive = true
-                onSessionActive()
-            }
-            return
-        }
         isReopening = true
         reconnectAttempts++
-        val delayMs = (600L * reconnectAttempts).coerceAtMost(3000L)
+        if (!notifiedSessionActive && reconnectAttempts >= 2) {
+            notifiedSessionActive = true
+            onSessionActive()
+        }
+        val delayMs = if (immediate) 200L else (800L * reconnectAttempts.coerceAtMost(6)).coerceAtMost(4000L)
         val camHandler = handler ?: return
         camHandler.postDelayed({
             if (isStopped) {
@@ -268,6 +291,10 @@ class FrontCameraController(
     fun stop() {
         isStopped = true
         isReopening = false
+        if (availabilityRegistered) {
+            runCatching { cameraManager.unregisterAvailabilityCallback(availabilityCallback) }
+            availabilityRegistered = false
+        }
         runCatching { handler?.removeCallbacksAndMessages(null) }
         runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
@@ -297,7 +324,6 @@ class FrontCameraController(
 
     private fun chooseFpsRange(ranges: Array<Range<Int>>?, target: Int): Range<Int>? {
         if (ranges == null || ranges.isEmpty()) return null
-        // Prefer flexible ranges (e.g. [15, 30]) over locked [30, 30] if low-light drops fps
         return ranges.filter { it.upper >= target }
             .minByOrNull { abs(it.upper - target) + if (it.lower < it.upper) 0 else 5 }
             ?: ranges.maxByOrNull { it.upper }
@@ -305,6 +331,5 @@ class FrontCameraController(
 
     companion object {
         private const val TAG = "FrontCameraController"
-        private const val MAX_RECONNECT_ATTEMPTS = 12
     }
 }

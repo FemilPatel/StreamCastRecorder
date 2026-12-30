@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -39,10 +40,13 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
 import android.view.Surface
+import android.view.View
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -120,6 +124,10 @@ class ScreenCastRecordService : Service() {
     private var lastTimerSecond = -1L
     private var lastHealthCheckMs = 0L
     private var lastKnownDisplayDeg = -1
+    private var keepAliveOverlayView: View? = null
+
+    @Volatile
+    private var cameraStatusLabel: String = ""
 
     private val displayManager by lazy {
         getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
@@ -226,12 +234,24 @@ class ScreenCastRecordService : Service() {
             try {
                 startForeground(NOTIF_ID_RECORDING, notif, types)
             } catch (secEx: SecurityException) {
-                Log.w(TAG, "FGS type restricted ($types), retrying mediaProjection only", secEx)
-                startForeground(
-                    NOTIF_ID_RECORDING,
-                    notif,
+                Log.w(TAG, "FGS type restricted ($types), retrying without mic", secEx)
+                val camOnly = if (cameraVisible && hasCamPerm) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                } else {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                )
+                }
+                try {
+                    startForeground(NOTIF_ID_RECORDING, notif, camOnly)
+                } catch (secEx2: SecurityException) {
+                    Log.w(TAG, "Camera FGS type restricted, retrying mediaProjection only", secEx2)
+                    cameraStatusLabel = "Blocked by OS"
+                    startForeground(
+                        NOTIF_ID_RECORDING,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    )
+                }
             }
         } else {
             startForeground(NOTIF_ID_RECORDING, notif)
@@ -339,6 +359,7 @@ class ScreenCastRecordService : Service() {
         lastHealthCheckMs = SystemClock.elapsedRealtime()
 
         if (needCameraReadyGate) {
+            mainHandler?.post { attachKeepAliveOverlayIfAllowed() }
             frontCameraController = FrontCameraController(
                 context = this,
                 targetSurfaceTexture = compositor.cameraSurfaceTexture,
@@ -352,6 +373,12 @@ class ScreenCastRecordService : Service() {
                 },
                 onSessionActive = {
                     signalRecordingActive()
+                },
+                onStatusChanged = { label ->
+                    cameraStatusLabel = label
+                    if (isRecording.get()) {
+                        mainHandler?.post { updateNotification() }
+                    }
                 }
             ).also { it.start() }
 
@@ -893,6 +920,7 @@ class ScreenCastRecordService : Service() {
         }
 
         mainHandler?.post {
+            detachKeepAliveOverlay()
             if (outputDisplayName.isNotBlank() && savedUriString != null) {
                 showSavedNotification(outputDisplayName, savedUriString)
             }
@@ -974,8 +1002,59 @@ class ScreenCastRecordService : Service() {
             it.copy(state = RecordingState.IDLE, errorMessage = message)
         }
         mainHandler?.post {
+            detachKeepAliveOverlay()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+        }
+    }
+
+    /**
+     * Attaches an invisible 1x1 non-touchable overlay window (only if user granted
+     * "Display over other apps") so Android / OEM background managers keep front camera
+     * access alive while other fullscreen apps or games are in the foreground.
+     */
+    private fun attachKeepAliveOverlayIfAllowed() {
+        if (keepAliveOverlayView != null) return
+        if (!Settings.canDrawOverlays(this)) return
+
+        runCatching {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val view = View(this).apply {
+                alpha = 0f
+            }
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val params = WindowManager.LayoutParams(
+                1,
+                1,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            wm.addView(view, params)
+            keepAliveOverlayView = view
+        }.onFailure {
+            Log.w(TAG, "Could not attach 1x1 keep-alive overlay", it)
+        }
+    }
+
+    private fun detachKeepAliveOverlay() {
+        val view = keepAliveOverlayView ?: return
+        keepAliveOverlayView = null
+        runCatching {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            wm.removeViewImmediate(view)
         }
     }
 
@@ -1062,10 +1141,11 @@ class ScreenCastRecordService : Service() {
         val mins = status.elapsedSeconds / 60
         val secs = status.elapsedSeconds % 60
         val timeText = String.format(Locale.US, "%02d:%02d", mins, secs)
+        val camSuffix = if (cameraStatusLabel.isNotBlank()) " • Cam: $cameraStatusLabel" else ""
         val text = if (isPaused.get()) {
             "Paused at $timeText • Tap Stop when finished"
         } else {
-            "Recording ($timeText) • Camera & banners hidden on screen"
+            "Recording ($timeText)$camSuffix • Hidden on screen"
         }
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID_RECORDING, buildRecordingNotification(text))
