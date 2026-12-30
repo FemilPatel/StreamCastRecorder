@@ -17,6 +17,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -65,12 +66,14 @@ class ScreenCastRecordService : Service() {
 
     private var videoEncoder: MediaCodec? = null
     private var audioEncoder: MediaCodec? = null
-    private var audioRecord: AudioRecord? = null
+    private var playbackAudioRecord: AudioRecord? = null
+    private var micAudioRecord: AudioRecord? = null
     private var mediaMuxer: MediaMuxer? = null
 
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
     private var audioThread: Thread? = null
+    private var micReaderThread: Thread? = null
     private var mainHandler: Handler? = null
 
     private var outputUri: Uri? = null
@@ -83,6 +86,7 @@ class ScreenCastRecordService : Service() {
     private val isRecording = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
+    private val recordingStateSignaled = AtomicBoolean(false)
 
     private val muxerLock = Any()
     private var videoTrackIndex = -1
@@ -99,12 +103,20 @@ class ScreenCastRecordService : Service() {
         val info: MediaCodec.BufferInfo
     )
 
+    // Lock-free-friendly latest-chunk ring queue for mic mixing without blocking playback capture
+    private val micLock = Any()
+    private var latestMicPcm: ByteArray? = null
+    private var latestMicLen = 0
+    private var latestMicSeq = 0L
+    private var consumedMicSeq = 0L
+
     private var startTimeNs = 0L
     private var pauseStartedNs = 0L
     private var totalPausedNs = 0L
     private var lastFrameTickMs = 0L
-    private var cameraSensorOrientation = 270
     private var lastTimerSecond = -1L
+    private var lastHealthCheckMs = 0L
+    private var lastKnownDisplayDeg = -1
 
     private val displayManager by lazy {
         getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
@@ -200,11 +212,11 @@ class ScreenCastRecordService : Service() {
             if (cameraVisible && hasCamPerm) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             }
-            val hasMicPerm = ContextCompat.checkSelfPermission(
+            val hasAudioPerm = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
-            if (layoutConfig.recordMic && hasMicPerm) {
+            if ((layoutConfig.recordMic || layoutConfig.recordScreenAudio) && hasAudioPerm) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
             try {
@@ -276,21 +288,19 @@ class ScreenCastRecordService : Service() {
         val compositor = GlCompositor(this, layoutConfig, encoderInputSurface)
         glCompositor = compositor
 
-        // 3. Optional Audio (Mic -> AAC)
-        val hasMicPerm = ContextCompat.checkSelfPermission(
+        // 3. Audio: Internal Screen Audio (Android 10+) + Optional Mic
+        val hasAudioPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        expectAudioTrack = layoutConfig.recordMic && hasMicPerm
-        if (expectAudioTrack) {
-            setupAudioEncoderAndRecord()
-        } else {
-            audioEosReached = true
-        }
+        setupAudioCaptureAndEncoder(projection, hasAudioPerm)
 
         // 4. Register MediaProjection callback & create off-screen VirtualDisplay
         projection.registerCallback(projectionCallback, glHandler)
         val screenDims = getCurrentScreenDimensions()
+        val initDispDeg = getCurrentDisplayRotationDeg()
+        lastKnownDisplayDeg = initDispDeg
+        compositor.displayRotationDeg = initDispDeg
         compositor.screenSourceWidth = screenDims.first
         compositor.screenSourceHeight = screenDims.second
         compositor.screenSurfaceTexture.setDefaultBufferSize(screenDims.first, screenDims.second)
@@ -306,28 +316,15 @@ class ScreenCastRecordService : Service() {
             glHandler
         )
 
-        // 5. Optional Front Camera2 -> off-screen SurfaceTexture
+        // 5. Front Camera2 -> off-screen SurfaceTexture
         val cameraVisible = layoutConfig.frames[FrameType.CAMERA]?.visible == true
         val hasCamPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-        if (cameraVisible && hasCamPerm) {
-            frontCameraController = FrontCameraController(
-                context = this,
-                targetSurfaceTexture = compositor.cameraSurfaceTexture,
-                targetSurface = compositor.cameraSurface,
-                targetFps = fps
-            ) { camW, camH, sensorOrient ->
-                cameraSensorOrientation = sensorOrient
-                compositor.cameraSourceWidth = camW
-                compositor.cameraSourceHeight = camH
-                compositor.cameraRotationDeg = computeCameraRotation(sensorOrient)
-            }.also { it.start() }
-        }
+        val needCameraReadyGate = cameraVisible && hasCamPerm
 
-        displayManager.registerDisplayListener(displayListener, glHandler)
-
+        recordingStateSignaled.set(false)
         isRecording.set(true)
         isPaused.set(false)
         isStopping.set(false)
@@ -335,20 +332,54 @@ class ScreenCastRecordService : Service() {
         totalPausedNs = 0L
         lastTimerSecond = -1L
         lastFrameTickMs = SystemClock.uptimeMillis()
+        lastHealthCheckMs = SystemClock.elapsedRealtime()
 
-        RecorderStateHolder.update {
-            it.copy(
-                state = RecordingState.RECORDING,
-                elapsedSeconds = 0L,
-                errorMessage = null
-            )
+        if (needCameraReadyGate) {
+            frontCameraController = FrontCameraController(
+                context = this,
+                targetSurfaceTexture = compositor.cameraSurfaceTexture,
+                targetSurface = compositor.cameraSurface,
+                targetFps = fps,
+                onConfigured = { camW, camH, sensorOrient ->
+                    compositor.cameraSourceWidth = camW
+                    compositor.cameraSourceHeight = camH
+                    compositor.cameraSensorOrientation = sensorOrient
+                    compositor.displayRotationDeg = getCurrentDisplayRotationDeg()
+                },
+                onSessionActive = {
+                    signalRecordingActive()
+                }
+            ).also { it.start() }
+
+            // Safety fallback so recording starts even if camera takes longer to warm up
+            mainHandler?.postDelayed({
+                if (isRecording.get() && !isStopping.get()) {
+                    signalRecordingActive()
+                }
+            }, 1200L)
+        } else {
+            signalRecordingActive()
         }
-        mainHandler?.post { updateNotification() }
+
+        displayManager.registerDisplayListener(displayListener, glHandler)
 
         if (expectAudioTrack) {
-            startAudioLoop()
+            startAudioLoops()
         }
         scheduleNextFrame(fps)
+    }
+
+    private fun signalRecordingActive() {
+        if (recordingStateSignaled.compareAndSet(false, true)) {
+            RecorderStateHolder.update {
+                it.copy(
+                    state = RecordingState.RECORDING,
+                    elapsedSeconds = 0L,
+                    errorMessage = null
+                )
+            }
+            mainHandler?.post { updateNotification() }
+        }
     }
 
     private fun scheduleNextFrame(fps: Int) {
@@ -357,6 +388,18 @@ class ScreenCastRecordService : Service() {
             override fun run() {
                 if (!isRecording.get() || isStopping.get()) return
                 val compositor = glCompositor ?: return
+
+                // Periodically sync display rotation & camera health even if OEM suppresses display callback
+                val elapsedNowMs = SystemClock.elapsedRealtime()
+                if (elapsedNowMs - lastHealthCheckMs >= 500L) {
+                    lastHealthCheckMs = elapsedNowMs
+                    val curDeg = getCurrentDisplayRotationDeg()
+                    if (curDeg != lastKnownDisplayDeg) {
+                        lastKnownDisplayDeg = curDeg
+                        updateDisplayMetricsAndRotation()
+                    }
+                    frontCameraController?.checkHealthAndRecoverIfStalled()
+                }
 
                 if (isPaused.get()) {
                     compositor.updateAvailableTextures()
@@ -429,25 +472,74 @@ class ScreenCastRecordService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun setupAudioEncoderAndRecord() {
-        val sampleRate = 44100
+    private fun setupAudioCaptureAndEncoder(projection: MediaProjection, hasAudioPerm: Boolean) {
+        if (!hasAudioPerm || (!layoutConfig.recordScreenAudio && !layoutConfig.recordMic)) {
+            expectAudioTrack = false
+            audioEosReached = true
+            return
+        }
+
+        val sampleRate = AUDIO_SAMPLE_RATE
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
-        val bufferSize = (minBuf * 2).coerceAtLeast(4096)
+        val bufferSize = (minBuf * 4).coerceAtLeast(8192)
 
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            channelConfig,
-            encoding,
-            bufferSize
-        )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
+        // 1. Internal Screen / Game / Media audio (Android 10+)
+        if (layoutConfig.recordScreenAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
+
+                val format = AudioFormat.Builder()
+                    .setEncoding(encoding)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelConfig)
+                    .build()
+
+                val rec = AudioRecord.Builder()
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferSize)
+                    .setAudioPlaybackCaptureConfig(captureConfig)
+                    .build()
+
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    playbackAudioRecord = rec
+                } else {
+                    rec.release()
+                }
+            }.onFailure {
+                Log.w(TAG, "Playback AudioRecord unavailable", it)
+            }
+        }
+
+        // 2. Microphone audio (optional)
+        if (layoutConfig.recordMic) {
+            runCatching {
+                val mic = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    channelConfig,
+                    encoding,
+                    bufferSize
+                )
+                if (mic.state == AudioRecord.STATE_INITIALIZED) {
+                    micAudioRecord = mic
+                } else {
+                    mic.release()
+                }
+            }.onFailure {
+                Log.w(TAG, "Mic AudioRecord unavailable", it)
+            }
+        }
+
+        if (playbackAudioRecord == null && micAudioRecord == null) {
             expectAudioTrack = false
             audioEosReached = true
-            Log.w(TAG, "AudioRecord failed to initialize; continuing video-only")
+            Log.w(TAG, "No audio capture source initialized; continuing video-only")
             return
         }
 
@@ -463,26 +555,80 @@ class ScreenCastRecordService : Service() {
         val aEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
         aEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         aEncoder.start()
-
-        audioRecord = record
         audioEncoder = aEncoder
+        expectAudioTrack = true
     }
 
-    private fun startAudioLoop() {
-        val record = audioRecord ?: return
+    private fun startAudioLoops() {
         val aEncoder = audioEncoder ?: return
+        val playbackRec = playbackAudioRecord
+        val micRec = micAudioRecord
+
+        // If BOTH playback capture and mic are active, read mic on a separate thread so a game stealing mic never blocks internal audio!
+        if (playbackRec != null && micRec != null) {
+            micReaderThread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                val micBuf = ByteArray(AUDIO_CHUNK_BYTES)
+                runCatching {
+                    micRec.startRecording()
+                    while (isRecording.get() && !isStopping.get()) {
+                        val r = micRec.read(micBuf, 0, micBuf.size)
+                        if (r > 0) {
+                            synchronized(micLock) {
+                                if (latestMicPcm == null || latestMicPcm!!.size < r) {
+                                    latestMicPcm = ByteArray(AUDIO_CHUNK_BYTES)
+                                }
+                                System.arraycopy(micBuf, 0, latestMicPcm!!, 0, r)
+                                latestMicLen = r
+                                latestMicSeq++
+                            }
+                        } else if (r < 0) {
+                            Thread.sleep(20)
+                        }
+                    }
+                }.onFailure {
+                    Log.w(TAG, "Mic reader error (playback audio continues)", it)
+                }
+                runCatching { micRec.stop() }
+                runCatching { micRec.release() }
+            }, "MicReaderThread").apply { start() }
+        }
+
+        val primaryRec = playbackRec ?: micRec ?: return
+        val usingPlaybackPrimary = (playbackRec != null)
 
         audioThread = Thread({
+            var totalSamplesEncoded = 0L
+            val basePtsOffsetUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
+                .coerceAtLeast(0L)
+
             runCatching {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                val pcmBuf = ByteArray(2048)
-                record.startRecording()
+                val pcmBuf = ByteArray(AUDIO_CHUNK_BYTES)
+                val mixMicBuf = ByteArray(AUDIO_CHUNK_BYTES)
+                primaryRec.startRecording()
 
                 while (isRecording.get() && !isStopping.get()) {
-                    val read = record.read(pcmBuf, 0, pcmBuf.size)
+                    val read = primaryRec.read(pcmBuf, 0, pcmBuf.size)
                     if (read > 0 && !isPaused.get()) {
-                        val ptsUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
-                            .coerceAtLeast(0L)
+                        if (usingPlaybackPrimary && micRec != null) {
+                            var micBytes = 0
+                            synchronized(micLock) {
+                                if (latestMicSeq != consumedMicSeq && latestMicPcm != null && latestMicLen > 0) {
+                                    micBytes = latestMicLen.coerceAtMost(read)
+                                    System.arraycopy(latestMicPcm!!, 0, mixMicBuf, 0, micBytes)
+                                    consumedMicSeq = latestMicSeq
+                                }
+                            }
+                            if (micBytes >= 2) {
+                                mixPcm16InPlace(pcmBuf, mixMicBuf, micBytes)
+                            }
+                        }
+
+                        // Sample-accurate monotonic PTS prevents AAC drift / silent drops over long recordings
+                        val ptsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / AUDIO_SAMPLE_RATE
+                        totalSamplesEncoded += (read / 2)
+
                         val inIdx = aEncoder.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
                             val inBuf = aEncoder.getInputBuffer(inIdx)
@@ -490,6 +636,8 @@ class ScreenCastRecordService : Service() {
                             inBuf?.put(pcmBuf, 0, read)
                             aEncoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
                         }
+                    } else if (read < 0) {
+                        Thread.sleep(15)
                     }
                     drainAudioEncoder(endOfStream = false)
                 }
@@ -497,13 +645,12 @@ class ScreenCastRecordService : Service() {
                 // Signal audio EOS
                 val eosIdx = aEncoder.dequeueInputBuffer(10_000)
                 if (eosIdx >= 0) {
-                    val ptsUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
-                        .coerceAtLeast(0L)
+                    val eosPtsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / AUDIO_SAMPLE_RATE
                     aEncoder.queueInputBuffer(
                         eosIdx,
                         0,
                         0,
-                        ptsUs,
+                        eosPtsUs,
                         MediaCodec.BUFFER_FLAG_END_OF_STREAM
                     )
                 }
@@ -511,9 +658,22 @@ class ScreenCastRecordService : Service() {
             }.onFailure { err ->
                 Log.e(TAG, "Audio capture loop error", err)
             }
-            runCatching { record.stop() }
-            runCatching { record.release() }
+
+            runCatching { primaryRec.stop() }
+            runCatching { primaryRec.release() }
         }, "AudioCaptureThread").apply { start() }
+    }
+
+    private fun mixPcm16InPlace(dst: ByteArray, src: ByteArray, byteCount: Int) {
+        var i = 0
+        while (i + 1 < byteCount) {
+            val a = ((dst[i + 1].toInt() shl 8) or (dst[i].toInt() and 0xFF)).toShort().toInt()
+            val b = ((src[i + 1].toInt() shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
+            val mixed = (a + b).coerceIn(-32768, 32767)
+            dst[i] = (mixed and 0xFF).toByte()
+            dst[i + 1] = ((mixed shr 8) and 0xFF).toByte()
+            i += 2
+        }
     }
 
     private fun drainVideoEncoder(endOfStream: Boolean) {
@@ -532,7 +692,7 @@ class ScreenCastRecordService : Service() {
 
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     synchronized(muxerLock) {
-                        if (!muxerStarted) {
+                        if (!muxerStarted && mediaMuxer != null) {
                             videoTrackIndex = mediaMuxer!!.addTrack(encoder.outputFormat)
                             maybeStartMuxerLocked()
                         }
@@ -576,7 +736,7 @@ class ScreenCastRecordService : Service() {
 
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     synchronized(muxerLock) {
-                        if (!muxerStarted) {
+                        if (!muxerStarted && mediaMuxer != null) {
                             audioTrackIndex = mediaMuxer!!.addTrack(encoder.outputFormat)
                             maybeStartMuxerLocked()
                         }
@@ -662,8 +822,12 @@ class ScreenCastRecordService : Service() {
         runCatching { mediaProjection?.stop() }
         mediaProjection = null
 
+        runCatching { micReaderThread?.join(1000) }
+        micReaderThread = null
         runCatching { audioThread?.join(1500) }
         audioThread = null
+        playbackAudioRecord = null
+        micAudioRecord = null
 
         runCatching { drainVideoEncoder(endOfStream = true) }
 
@@ -746,9 +910,12 @@ class ScreenCastRecordService : Service() {
         runCatching { mediaProjection?.unregisterCallback(projectionCallback) }
         runCatching { mediaProjection?.stop() }
         mediaProjection = null
-        runCatching { audioRecord?.stop() }
-        runCatching { audioRecord?.release() }
-        audioRecord = null
+        runCatching { playbackAudioRecord?.stop() }
+        runCatching { playbackAudioRecord?.release() }
+        playbackAudioRecord = null
+        runCatching { micAudioRecord?.stop() }
+        runCatching { micAudioRecord?.release() }
+        micAudioRecord = null
         runCatching { videoEncoder?.stop() }
         runCatching { videoEncoder?.release() }
         videoEncoder = null
@@ -793,7 +960,9 @@ class ScreenCastRecordService : Service() {
         compositor.screenSourceHeight = dims.second
         compositor.screenSurfaceTexture.setDefaultBufferSize(dims.first, dims.second)
         virtualDisplay?.resize(dims.first, dims.second, dims.third)
-        compositor.cameraRotationDeg = computeCameraRotation(cameraSensorOrientation)
+        val dispDeg = getCurrentDisplayRotationDeg()
+        lastKnownDisplayDeg = dispDeg
+        compositor.displayRotationDeg = dispDeg
     }
 
     private fun getCurrentScreenDimensions(): Triple<Int, Int, Int> {
@@ -833,15 +1002,13 @@ class ScreenCastRecordService : Service() {
 
     private fun makeEven(v: Int): Int = if (v % 2 == 0) v else v - 1
 
-    private fun computeCameraRotation(sensorOrientation: Int): Int {
-        val surfaceRotation = defaultDisplay?.rotation ?: Surface.ROTATION_0
-        val displayDeg = when (surfaceRotation) {
+    private fun getCurrentDisplayRotationDeg(): Int {
+        return when (defaultDisplay?.rotation ?: Surface.ROTATION_0) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        return (sensorOrientation + displayDeg) % 360
     }
 
     private fun createNotificationChannels() {
@@ -960,6 +1127,9 @@ class ScreenCastRecordService : Service() {
         private const val CHANNEL_SAVED = "streamcast_saved"
         private const val NOTIF_ID_RECORDING = 1001
         private const val NOTIF_ID_SAVED = 1002
+        private const val AUDIO_SAMPLE_RATE = 44100
+        private const val AUDIO_CHUNK_BYTES = 2048
+        private const val MAX_PENDING_SAMPLES = 240
 
         const val ACTION_START = "com.streamcast.recorder.START"
         const val ACTION_PAUSE = "com.streamcast.recorder.PAUSE"
@@ -969,6 +1139,5 @@ class ScreenCastRecordService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_LAYOUT_JSON = "layout_json"
-        private const val MAX_PENDING_SAMPLES = 240
     }
 }

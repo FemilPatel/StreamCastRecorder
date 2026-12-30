@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.streamcast.recorder.R
 import com.streamcast.recorder.data.LayoutRepository
@@ -57,11 +58,14 @@ class MainActivity : AppCompatActivity() {
             ).show()
             return@registerForActivityResult
         }
-        if (currentConfig.recordMic && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+        if ((currentConfig.recordMic || (currentConfig.recordScreenAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)) &&
+            !hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) {
             currentConfig.recordMic = false
+            currentConfig.recordScreenAudio = false
             repository.saveConfig(currentConfig)
             refreshSettingsButtons()
-            Toast.makeText(this, "Mic denied — continuing video-only", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Audio permission denied — continuing video-only", Toast.LENGTH_SHORT).show()
         }
         launchScreenCaptureConsent()
     }
@@ -72,13 +76,22 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             repository.saveConfig(currentConfig)
             pendingMinimizeOnStart = currentConfig.minimizeOnStart
-            val serviceIntent = Intent(this, ScreenCastRecordService::class.java).apply {
-                action = ScreenCastRecordService.ACTION_START
-                putExtra(ScreenCastRecordService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(ScreenCastRecordService.EXTRA_RESULT_DATA, result.data)
-                putExtra(ScreenCastRecordService.EXTRA_LAYOUT_JSON, currentConfig.toJsonString())
+            val resultCode = result.resultCode
+            val resultData = result.data
+            lifecycleScope.launch {
+                lifecycle.withResumed {
+                    val serviceIntent = Intent(
+                        this@MainActivity,
+                        ScreenCastRecordService::class.java
+                    ).apply {
+                        action = ScreenCastRecordService.ACTION_START
+                        putExtra(ScreenCastRecordService.EXTRA_RESULT_CODE, resultCode)
+                        putExtra(ScreenCastRecordService.EXTRA_RESULT_DATA, resultData)
+                        putExtra(ScreenCastRecordService.EXTRA_LAYOUT_JSON, currentConfig.toJsonString())
+                    }
+                    ContextCompat.startForegroundService(this@MainActivity, serviceIntent)
+                }
             }
-            ContextCompat.startForegroundService(this, serviceIntent)
         } else {
             Toast.makeText(this, "Screen capture permission cancelled", Toast.LENGTH_SHORT).show()
         }
@@ -213,6 +226,17 @@ class MainActivity : AppCompatActivity() {
                 .show(supportFragmentManager, "BannerEditor")
         }
 
+        binding.btnScreenAudioToggle.setOnClickListener {
+            if (isRecordingActive()) return@setOnClickListener
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                Toast.makeText(this, "Internal screen audio requires Android 10+", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            currentConfig.recordScreenAudio = !currentConfig.recordScreenAudio
+            repository.saveConfig(currentConfig)
+            refreshSettingsButtons()
+        }
+
         binding.btnMicToggle.setOnClickListener {
             if (isRecordingActive()) return@setOnClickListener
             currentConfig.recordMic = !currentConfig.recordMic
@@ -263,6 +287,7 @@ class MainActivity : AppCompatActivity() {
                     binding.frameEditor.isLocked = active
                     binding.btnOrientation.isEnabled = !active
                     binding.btnPresets.isEnabled = !active
+                    binding.btnScreenAudioToggle.isEnabled = !active
                     binding.btnMicToggle.isEnabled = !active
                     binding.btnResolution.isEnabled = !active
                     binding.btnFps.isEnabled = !active
@@ -347,6 +372,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshSettingsButtons() {
+        val screenAudioSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        binding.btnScreenAudioToggle.visibility = if (screenAudioSupported) View.VISIBLE else View.GONE
+        binding.btnScreenAudioToggle.text =
+            if (currentConfig.recordScreenAudio) "Audio: ON" else "Audio: OFF"
         binding.btnMicToggle.text = if (currentConfig.recordMic) "Mic: ON" else "Mic: OFF"
         binding.btnResolution.text = "${currentConfig.resolutionShortSide}p"
         binding.btnFps.text = "${currentConfig.fps} fps"
@@ -359,7 +388,9 @@ class MainActivity : AppCompatActivity() {
         if (cameraVisible && !hasPermission(Manifest.permission.CAMERA)) {
             needed.add(Manifest.permission.CAMERA)
         }
-        if (currentConfig.recordMic && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+        val needAudio = currentConfig.recordMic ||
+            (currentConfig.recordScreenAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        if (needAudio && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
             needed.add(Manifest.permission.RECORD_AUDIO)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

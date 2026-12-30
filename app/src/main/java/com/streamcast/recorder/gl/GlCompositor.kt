@@ -11,6 +11,7 @@ import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Surface
 import com.streamcast.recorder.model.FrameConfig
 import com.streamcast.recorder.model.FrameType
@@ -20,7 +21,8 @@ import com.streamcast.recorder.util.BannerBitmapRenderer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.max
 
 class GlCompositor(
@@ -50,6 +52,7 @@ class GlCompositor(
     private val cameraMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val workMatrix = FloatArray(16)
+    private val userTexMat = FloatArray(16)
 
     @Volatile
     var screenSourceWidth: Int = outputW
@@ -64,7 +67,10 @@ class GlCompositor(
     var cameraSourceHeight: Int = 720
 
     @Volatile
-    var cameraRotationDeg: Int = 0
+    var cameraSensorOrientation: Int = 270
+
+    @Volatile
+    var displayRotationDeg: Int = 0
 
     @Volatile
     var hasCameraFrame: Boolean = false
@@ -72,8 +78,9 @@ class GlCompositor(
     @Volatile
     var hasScreenFrame: Boolean = false
 
-    private val screenFramePending = AtomicBoolean(false)
-    private val cameraFramePending = AtomicBoolean(false)
+    private val screenPendingCount = AtomicInteger(0)
+    private val cameraPendingCount = AtomicInteger(0)
+    private var loggedCameraMatrixOnce = false
 
     private val quadCoords = floatArrayOf(
         -1f, 1f,   // top-left
@@ -118,11 +125,11 @@ class GlCompositor(
 
         screenSurfaceTexture = SurfaceTexture(screenTexId).apply {
             setDefaultBufferSize(outputW, outputH)
-            setOnFrameAvailableListener({ screenFramePending.set(true) }, listenerHandler)
+            setOnFrameAvailableListener({ screenPendingCount.incrementAndGet() }, listenerHandler)
         }
         cameraSurfaceTexture = SurfaceTexture(cameraTexId).apply {
             setDefaultBufferSize(1280, 720)
-            setOnFrameAvailableListener({ cameraFramePending.set(true) }, listenerHandler)
+            setOnFrameAvailableListener({ cameraPendingCount.incrementAndGet() }, listenerHandler)
         }
 
         screenSurface = Surface(screenSurfaceTexture)
@@ -151,18 +158,36 @@ class GlCompositor(
     }
 
     private fun consumePendingFrames() {
-        if (screenFramePending.compareAndSet(true, false)) {
+        var screenCount = screenPendingCount.getAndSet(0)
+        if (screenCount > 0) {
             runCatching {
-                screenSurfaceTexture.updateTexImage()
+                while (screenCount-- > 0) {
+                    screenSurfaceTexture.updateTexImage()
+                }
                 screenSurfaceTexture.getTransformMatrix(screenMatrix)
                 hasScreenFrame = true
+            }.onFailure {
+                Log.w(TAG, "screenSurfaceTexture updateTexImage failed", it)
             }
         }
-        if (cameraFramePending.compareAndSet(true, false)) {
+        var cameraCount = cameraPendingCount.getAndSet(0)
+        if (cameraCount > 0) {
             runCatching {
-                cameraSurfaceTexture.updateTexImage()
+                while (cameraCount-- > 0) {
+                    cameraSurfaceTexture.updateTexImage()
+                }
                 cameraSurfaceTexture.getTransformMatrix(cameraMatrix)
                 hasCameraFrame = true
+                if (!loggedCameraMatrixOnce) {
+                    loggedCameraMatrixOnce = true
+                    Log.i(
+                        TAG,
+                        "Camera first frame matrix=[${cameraMatrix.take(8).joinToString(",") { "%.2f".format(it) }}], " +
+                            "sensor=$cameraSensorOrientation, displayDeg=$displayRotationDeg, src=${cameraSourceWidth}x$cameraSourceHeight"
+                    )
+                }
+            }.onFailure {
+                Log.w(TAG, "cameraSurfaceTexture updateTexImage failed", it)
             }
         }
     }
@@ -195,6 +220,7 @@ class GlCompositor(
                             srcW = screenSourceWidth,
                             srcH = screenSourceHeight,
                             rotationDeg = 0,
+                            rotSwapped = false,
                             mirror = false
                         )
                     }
@@ -202,13 +228,15 @@ class GlCompositor(
 
                 FrameType.CAMERA -> {
                     if (hasCameraFrame) {
+                        val (camRotDeg, camSwapped) = computeEffectiveCameraRotation()
                         drawExternalFrame(
                             texId = cameraTexId,
                             baseMatrix = cameraMatrix,
                             frame = frame,
                             srcW = cameraSourceWidth,
                             srcH = cameraSourceHeight,
-                            rotationDeg = cameraRotationDeg,
+                            rotationDeg = camRotDeg,
+                            rotSwapped = camSwapped,
                             mirror = layoutConfig.mirrorFrontCamera
                         )
                     }
@@ -226,6 +254,26 @@ class GlCompositor(
         eglCore.swapBuffers(eglSurface)
     }
 
+    /**
+     * Handles both AOSP SurfaceTexture (Y-flip only, buffer in sensor orientation)
+     * and OEM Camera HALs that bake sensor orientation into SurfaceTexture.getTransformMatrix().
+     */
+    private fun computeEffectiveCameraRotation(): Pair<Int, Boolean> {
+        val baseHas90or270 = abs(cameraMatrix[0]) < 0.25f && abs(cameraMatrix[1]) > 0.5f
+        val dispDeg = ((displayRotationDeg % 360) + 360) % 360
+        return if (baseHas90or270) {
+            // baseMatrix already rotates raw sensor into device natural (Portrait) orientation
+            val extraRot = (360 - dispDeg) % 360
+            val isPortraitDisplay = (dispDeg == 0 || dispDeg == 180)
+            extraRot to isPortraitDisplay
+        } else {
+            // Standard Camera2 SurfaceTexture: raw buffer is in sensor orientation
+            val extraRot = (cameraSensorOrientation + dispDeg) % 360
+            val swapped = (extraRot == 90 || extraRot == 270)
+            extraRot to swapped
+        }
+    }
+
     private fun drawExternalFrame(
         texId: Int,
         baseMatrix: FloatArray,
@@ -233,11 +281,11 @@ class GlCompositor(
         srcW: Int,
         srcH: Int,
         rotationDeg: Int,
+        rotSwapped: Boolean,
         mirror: Boolean
     ) {
         val dstPxW = frame.rect.width * outputW
         val dstPxH = frame.rect.height * outputH
-        val rotSwapped = (rotationDeg == 90 || rotationDeg == 270)
         val effSrcW = if (rotSwapped) srcH.toFloat() else srcW.toFloat()
         val effSrcH = if (rotSwapped) srcW.toFloat() else srcH.toFloat()
 
@@ -275,7 +323,6 @@ class GlCompositor(
         updateQuadBuffer(quadX, quadY, quadW, quadH)
 
         // Build texture transform around (0.5, 0.5) before applying SurfaceTexture's baseMatrix
-        val userTexMat = FloatArray(16)
         Matrix.setIdentityM(userTexMat, 0)
         Matrix.translateM(userTexMat, 0, 0.5f, 0.5f, 0f)
         if (rotationDeg != 0) {
@@ -359,6 +406,8 @@ class GlCompositor(
     }
 
     fun release() {
+        runCatching { screenSurfaceTexture.setOnFrameAvailableListener(null) }
+        runCatching { cameraSurfaceTexture.setOnFrameAvailableListener(null) }
         runCatching { screenSurface.release() }
         runCatching { cameraSurface.release() }
         runCatching { screenSurfaceTexture.release() }
@@ -455,6 +504,8 @@ class GlCompositor(
     }
 
     companion object {
+        private const val TAG = "GlCompositor"
+
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
             attribute vec4 aTexCoord;

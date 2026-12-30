@@ -142,6 +142,7 @@ data class StreamLayoutConfig(
     var orientation: VideoOrientation = VideoOrientation.LANDSCAPE,
     var resolutionShortSide: Int = 720,
     var fps: Int = 30,
+    var recordScreenAudio: Boolean = true,
     var recordMic: Boolean = true,
     var minimizeOnStart: Boolean = true,
     var mirrorFrontCamera: Boolean = true,
@@ -176,6 +177,7 @@ data class StreamLayoutConfig(
             orientation = orientation,
             resolutionShortSide = resolutionShortSide,
             fps = fps,
+            recordScreenAudio = recordScreenAudio,
             recordMic = recordMic,
             minimizeOnStart = minimizeOnStart,
             mirrorFrontCamera = mirrorFrontCamera,
@@ -190,6 +192,7 @@ data class StreamLayoutConfig(
         root.put("orientation", orientation.name)
         root.put("resolutionShortSide", resolutionShortSide)
         root.put("fps", fps)
+        root.put("recordScreenAudio", recordScreenAudio)
         root.put("recordMic", recordMic)
         root.put("minimizeOnStart", minimizeOnStart)
         root.put("mirrorFrontCamera", mirrorFrontCamera)
@@ -216,6 +219,7 @@ data class StreamLayoutConfig(
             val config = defaultConfig(orientation)
             config.resolutionShortSide = root.optInt("resolutionShortSide", 720)
             config.fps = root.optInt("fps", 30)
+            config.recordScreenAudio = root.optBoolean("recordScreenAudio", true)
             config.recordMic = root.optBoolean("recordMic", true)
             config.minimizeOnStart = root.optBoolean("minimizeOnStart", true)
             config.mirrorFrontCamera = root.optBoolean("mirrorFrontCamera", true)
