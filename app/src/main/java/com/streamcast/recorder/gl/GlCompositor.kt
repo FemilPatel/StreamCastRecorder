@@ -260,18 +260,11 @@ class GlCompositor(
      */
     private fun computeEffectiveCameraRotation(): Pair<Int, Boolean> {
         val baseHas90or270 = abs(cameraMatrix[0]) < 0.25f && abs(cameraMatrix[1]) > 0.5f
-        val dispDeg = ((displayRotationDeg % 360) + 360) % 360
-        return if (baseHas90or270) {
-            // baseMatrix already rotates raw sensor into device natural (Portrait) orientation
-            val extraRot = (360 - dispDeg) % 360
-            val isPortraitDisplay = (dispDeg == 0 || dispDeg == 180)
-            extraRot to isPortraitDisplay
-        } else {
-            // Standard Camera2 SurfaceTexture: raw buffer is in sensor orientation
-            val extraRot = (cameraSensorOrientation + dispDeg) % 360
-            val swapped = (extraRot == 90 || extraRot == 270)
-            extraRot to swapped
-        }
+        return computeCameraRotationAndSwap(
+            baseHas90or270 = baseHas90or270,
+            sensorOrientation = cameraSensorOrientation,
+            displayRotationDeg = displayRotationDeg
+        )
     }
 
     private fun drawExternalFrame(
@@ -505,6 +498,23 @@ class GlCompositor(
 
     companion object {
         private const val TAG = "GlCompositor"
+
+        internal fun computeCameraRotationAndSwap(
+            baseHas90or270: Boolean,
+            sensorOrientation: Int,
+            displayRotationDeg: Int
+        ): Pair<Int, Boolean> {
+            val dispDeg = ((displayRotationDeg % 360) + 360) % 360
+            return if (baseHas90or270) {
+                val extraRot = (360 - dispDeg) % 360
+                val isPortraitDisplay = (dispDeg == 0 || dispDeg == 180)
+                extraRot to isPortraitDisplay
+            } else {
+                val extraRot = (((sensorOrientation + dispDeg) % 360) + 360) % 360
+                val swapped = (extraRot == 90 || extraRot == 270)
+                extraRot to swapped
+            }
+        }
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
