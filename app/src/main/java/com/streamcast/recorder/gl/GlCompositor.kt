@@ -11,6 +11,7 @@ import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.streamcast.recorder.model.FrameConfig
@@ -44,9 +45,13 @@ class GlCompositor(
     private val bannerTexIds = mutableMapOf<FrameType, Int>()
 
     val screenSurfaceTexture: SurfaceTexture
-    val cameraSurfaceTexture: SurfaceTexture
+    var cameraSurfaceTexture: SurfaceTexture
+        private set
     val screenSurface: Surface
-    val cameraSurface: Surface
+    var cameraSurface: Surface
+        private set
+
+    private val glHandler: Handler?
 
     private val screenMatrix = FloatArray(16)
     private val cameraMatrix = FloatArray(16)
@@ -78,6 +83,10 @@ class GlCompositor(
     @Volatile
     var hasScreenFrame: Boolean = false
 
+    @Volatile
+    var lastCameraTextureUpdateMs: Long = 0L
+
+    private var lastCameraTextureTs: Long = 0L
     private val screenPendingCount = AtomicInteger(0)
     private val cameraPendingCount = AtomicInteger(0)
     private var loggedCameraMatrixOnce = false
@@ -122,15 +131,13 @@ class GlCompositor(
 
         val glLooper = Looper.myLooper()
         val listenerHandler = if (glLooper != null) Handler(glLooper) else null
+        glHandler = listenerHandler
 
         screenSurfaceTexture = SurfaceTexture(screenTexId).apply {
             setDefaultBufferSize(outputW, outputH)
             setOnFrameAvailableListener({ screenPendingCount.incrementAndGet() }, listenerHandler)
         }
-        cameraSurfaceTexture = SurfaceTexture(cameraTexId).apply {
-            setDefaultBufferSize(1280, 720)
-            setOnFrameAvailableListener({ cameraPendingCount.incrementAndGet() }, listenerHandler)
-        }
+        cameraSurfaceTexture = createCameraSurfaceTexture(cameraTexId, 1280, 720)
 
         screenSurface = Surface(screenSurfaceTexture)
         cameraSurface = Surface(cameraSurfaceTexture)
@@ -152,6 +159,35 @@ class GlCompositor(
         }
     }
 
+    private fun createCameraSurfaceTexture(texId: Int, w: Int, h: Int): SurfaceTexture {
+        return SurfaceTexture(texId).apply {
+            setDefaultBufferSize(w, h)
+            setOnFrameAvailableListener({ cameraPendingCount.incrementAndGet() }, glHandler)
+        }
+    }
+
+    /**
+     * Must be called on the GL render thread when reopening a stalled Camera2 session
+     * so the new CameraCaptureSession gets a clean BufferQueue producer connection.
+     */
+    fun recreateCameraSurface(width: Int, height: Int): Pair<SurfaceTexture, Surface> {
+        eglCore.makeCurrent(eglSurface)
+        runCatching { cameraSurfaceTexture.setOnFrameAvailableListener(null) }
+        runCatching { cameraSurface.release() }
+        runCatching { cameraSurfaceTexture.release() }
+        if (cameraTexId != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
+        }
+        cameraTexId = createExternalTexture()
+        cameraPendingCount.set(0)
+        lastCameraTextureTs = 0L
+        val st = createCameraSurfaceTexture(cameraTexId, width.coerceAtLeast(320), height.coerceAtLeast(240))
+        val surf = Surface(st)
+        cameraSurfaceTexture = st
+        cameraSurface = surf
+        return st to surf
+    }
+
     fun updateAvailableTextures() {
         eglCore.makeCurrent(eglSurface)
         consumePendingFrames()
@@ -159,9 +195,10 @@ class GlCompositor(
 
     private fun consumePendingFrames() {
         var screenCount = screenPendingCount.getAndSet(0)
-        if (screenCount > 0) {
+        if (screenCount > 0 || hasScreenFrame) {
             runCatching {
-                while (screenCount-- > 0) {
+                val updates = screenCount.coerceAtLeast(1)
+                repeat(updates) {
                     screenSurfaceTexture.updateTexImage()
                 }
                 screenSurfaceTexture.getTransformMatrix(screenMatrix)
@@ -171,14 +208,23 @@ class GlCompositor(
             }
         }
         var cameraCount = cameraPendingCount.getAndSet(0)
-        if (cameraCount > 0) {
+        if (cameraCount > 0 || hasCameraFrame) {
             runCatching {
-                while (cameraCount-- > 0) {
+                val updates = cameraCount.coerceAtLeast(1)
+                repeat(updates) {
                     cameraSurfaceTexture.updateTexImage()
                 }
                 cameraSurfaceTexture.getTransformMatrix(cameraMatrix)
-                hasCameraFrame = true
-                if (!loggedCameraMatrixOnce) {
+                val ts = cameraSurfaceTexture.timestamp
+                if (ts != 0L && ts != lastCameraTextureTs) {
+                    lastCameraTextureTs = ts
+                    lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
+                }
+                if (cameraCount > 0 && !hasCameraFrame) {
+                    hasCameraFrame = true
+                    lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
+                }
+                if (hasCameraFrame && !loggedCameraMatrixOnce) {
                     loggedCameraMatrixOnce = true
                     Log.i(
                         TAG,

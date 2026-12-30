@@ -362,9 +362,16 @@ class ScreenCastRecordService : Service() {
             mainHandler?.post { attachKeepAliveOverlayIfAllowed() }
             frontCameraController = FrontCameraController(
                 context = this,
-                targetSurfaceTexture = compositor.cameraSurfaceTexture,
-                targetSurface = compositor.cameraSurface,
+                initialSurfaceTexture = compositor.cameraSurfaceTexture,
+                initialSurface = compositor.cameraSurface,
                 targetFps = fps,
+                requestFreshSurface = { reqW, reqH, cb ->
+                    glHandler?.post {
+                        val comp = glCompositor ?: return@post
+                        val (newSt, newSurf) = comp.recreateCameraSurface(reqW, reqH)
+                        cb(newSt, newSurf)
+                    }
+                },
                 onConfigured = { camW, camH, sensorOrient ->
                     compositor.cameraSourceWidth = camW
                     compositor.cameraSourceHeight = camH
@@ -429,7 +436,10 @@ class ScreenCastRecordService : Service() {
                         lastKnownDisplayDeg = curDeg
                         updateDisplayMetricsAndRotation()
                     }
-                    frontCameraController?.checkHealthAndRecoverIfStalled()
+                    frontCameraController?.checkHealthAndRecoverIfStalled(
+                        lastTextureFrameMs = compositor.lastCameraTextureUpdateMs,
+                        hasAnyTextureFrame = compositor.hasCameraFrame
+                    )
                 }
 
                 if (isPaused.get()) {
@@ -1020,7 +1030,9 @@ class ScreenCastRecordService : Service() {
         runCatching {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val view = View(this).apply {
-                alpha = 0f
+                // Non-zero tiny alpha keeps SurfaceFlinger / WindowManager treating this 1x1 pixel as active
+                setBackgroundColor(0x05000000)
+                alpha = 0.02f
             }
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
