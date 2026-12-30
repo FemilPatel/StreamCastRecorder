@@ -136,7 +136,7 @@ class StreamCastUnitTests {
         assertTrue(BannerBitmapRenderer.isSupportedMime("image/png"))
         assertTrue(BannerBitmapRenderer.isSupportedMime("image/jpeg"))
         assertTrue(BannerBitmapRenderer.isSupportedMime("image/webp"))
-        assertTrue(BannerBitmapRenderer.isSupportedMime("image/gif"))
+        assertFalse(BannerBitmapRenderer.isSupportedMime("image/gif"))
         assertFalse(BannerBitmapRenderer.isSupportedMime("video/mp4"))
         assertEquals("2.50 MB", BannerBitmapRenderer.formatFileSize(2621440L))
     }

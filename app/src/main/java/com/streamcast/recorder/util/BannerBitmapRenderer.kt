@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Movie
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -17,27 +16,19 @@ import android.text.TextPaint
 import com.streamcast.recorder.model.BannerConfig
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
 object BannerBitmapRenderer {
 
     const val MAX_BANNER_FILE_BYTES: Long = 10L * 1024L * 1024L // 10 MB
-    private const val MAX_GIF_FRAMES = 48
-
-    data class BannerFrame(
-        val bitmap: Bitmap,
-        val delayMs: Int
-    )
 
     data class BannerImageMetadata(
         val displayName: String,
         val width: Int,
         val height: Int,
         val sizeBytes: Long,
-        val mimeType: String,
-        val isGif: Boolean
+        val mimeType: String
     )
 
     fun formatAspectRatio(widthPx: Int, heightPx: Int): String {
@@ -79,8 +70,7 @@ object BannerBitmapRenderer {
         return lower == "image/png" ||
             lower == "image/jpeg" ||
             lower == "image/jpg" ||
-            lower == "image/webp" ||
-            lower == "image/gif"
+            lower == "image/webp"
     }
 
     fun inspectBannerImage(context: Context, uri: Uri): BannerImageMetadata? {
@@ -114,34 +104,19 @@ object BannerBitmapRenderer {
             }
 
             val mime = context.contentResolver.getType(uri).orEmpty()
-            val headerBytes = ByteArray(6)
-            var readHeader = 0
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                readHeader = stream.read(headerBytes)
-            }
-            val headerStr = if (readHeader >= 4) String(headerBytes, 0, readHeader, Charsets.US_ASCII) else ""
-            val isGif = mime.equals("image/gif", ignoreCase = true) ||
-                headerStr.startsWith("GIF8") ||
-                displayName.endsWith(".gif", ignoreCase = true)
-
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, opts)
             }
 
-            val resolvedMime = when {
-                isGif -> "image/gif"
-                opts.outMimeType?.isNotBlank() == true -> opts.outMimeType
-                else -> mime
-            }
+            val resolvedMime = if (opts.outMimeType?.isNotBlank() == true) opts.outMimeType else mime
 
             BannerImageMetadata(
                 displayName = displayName,
                 width = opts.outWidth.coerceAtLeast(0),
                 height = opts.outHeight.coerceAtLeast(0),
                 sizeBytes = sizeBytes,
-                mimeType = resolvedMime,
-                isGif = isGif
+                mimeType = resolvedMime
             )
         }.getOrNull()
     }
@@ -152,75 +127,20 @@ object BannerBitmapRenderer {
         widthPx: Int,
         heightPx: Int
     ): Bitmap {
-        return renderBannerFrames(context, banner, widthPx, heightPx, maxGifFrames = 1)
-            .first().bitmap
-    }
-
-    fun renderBannerFrames(
-        context: Context,
-        banner: BannerConfig,
-        widthPx: Int,
-        heightPx: Int,
-        maxGifFrames: Int = MAX_GIF_FRAMES
-    ): List<BannerFrame> {
         val w = widthPx.coerceAtLeast(64)
         val h = heightPx.coerceAtLeast(64)
-        val uriStr = banner.imageUri
-
-        if (uriStr != null && maxGifFrames > 1) {
-            val uri = Uri.parse(uriStr)
-            val meta = inspectBannerImage(context, uri)
-            if (meta?.isGif == true && (meta.sizeBytes <= 0L || meta.sizeBytes <= MAX_BANNER_FILE_BYTES)) {
-                val movie = loadMovie(context, uri)
-                if (movie != null && movie.duration() > 0 && movie.width() > 0 && movie.height() > 0) {
-                    val totalDur = movie.duration()
-                    val stepMs = max(50, ceil(totalDur.toDouble() / maxGifFrames).toInt())
-                    val frames = mutableListOf<BannerFrame>()
-                    var t = 0
-                    while (t < totalDur && frames.size < maxGifFrames) {
-                        val bmp = renderBannerWithDrawer(w, h, banner) { canvas, dst ->
-                            movie.setTime(t)
-                            drawMovieCenterCrop(canvas, movie, dst)
-                        }
-                        val delay = min(stepMs, (totalDur - t).coerceAtLeast(50))
-                        frames.add(BannerFrame(bmp, delay))
-                        t += stepMs
-                    }
-                    if (frames.isNotEmpty()) return frames
-                }
-            }
-        }
-
-        val userImage = uriStr?.let { loadScaledBitmap(context, Uri.parse(it), w, h) }
-        val bmp = renderBannerWithDrawer(
-            w = w,
-            h = h,
-            banner = banner,
-            imageDrawer = if (userImage != null) {
-                { canvas, dst -> drawCenterCrop(canvas, userImage, dst) }
-            } else {
-                null
-            }
-        )
-        userImage?.recycle()
-        return listOf(BannerFrame(bmp, 0))
-    }
-
-    private fun renderBannerWithDrawer(
-        w: Int,
-        h: Int,
-        banner: BannerConfig,
-        imageDrawer: ((Canvas, RectF) -> Unit)?
-    ): Bitmap {
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
+        // Background
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = banner.backgroundColor
             style = Paint.Style.FILL
         }
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
 
+        // Optional static image/logo
+        val userImage = banner.imageUri?.let { loadScaledBitmap(context, Uri.parse(it), w, h) }
         val isVertical = h > w * 1.15f
         val padding = max(8f, min(w, h) * 0.08f)
 
@@ -229,21 +149,22 @@ object BannerBitmapRenderer {
         val textRight = w - padding
         val textBottom = h - padding
 
-        if (imageDrawer != null) {
+        if (userImage != null) {
             val hasText = banner.title.isNotBlank() || banner.subtitle.isNotBlank()
             if (!hasText) {
-                imageDrawer(canvas, RectF(0f, 0f, w.toFloat(), h.toFloat()))
+                drawCenterCrop(canvas, userImage, RectF(0f, 0f, w.toFloat(), h.toFloat()))
             } else if (isVertical) {
                 val imgHeight = min(h * 0.36f, w - padding * 2)
                 val imgRect = RectF(padding, padding, w - padding, padding + imgHeight)
-                imageDrawer(canvas, imgRect)
+                drawCenterCrop(canvas, userImage, imgRect)
                 textTop = imgRect.bottom + padding
             } else {
                 val imgSize = h - padding * 2
                 val imgRect = RectF(padding, padding, padding + imgSize, h - padding)
-                imageDrawer(canvas, imgRect)
+                drawCenterCrop(canvas, userImage, imgRect)
                 textLeft = imgRect.right + padding
             }
+            userImage.recycle()
         }
 
         val availWidth = (textRight - textLeft).toInt().coerceAtLeast(16)
@@ -314,33 +235,6 @@ object BannerBitmapRenderer {
         }
 
         return bitmap
-    }
-
-    @Suppress("DEPRECATION")
-    private fun loadMovie(context: Context, uri: Uri): Movie? {
-        return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                Movie.decodeStream(stream)
-            }
-        }.getOrNull()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun drawMovieCenterCrop(canvas: Canvas, movie: Movie, dst: RectF) {
-        val mw = movie.width().toFloat().coerceAtLeast(1f)
-        val mh = movie.height().toFloat().coerceAtLeast(1f)
-        val scale = max(dst.width() / mw, dst.height() / mh)
-        val drawnW = mw * scale
-        val drawnH = mh * scale
-        val left = dst.left + (dst.width() - drawnW) / 2f
-        val top = dst.top + (dst.height() - drawnH) / 2f
-
-        canvas.save()
-        canvas.clipRect(dst)
-        canvas.translate(left, top)
-        canvas.scale(scale, scale)
-        movie.draw(canvas, 0f, 0f)
-        canvas.restore()
     }
 
     private fun drawCenterCrop(canvas: Canvas, src: Bitmap, dst: RectF) {

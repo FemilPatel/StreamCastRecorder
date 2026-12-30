@@ -40,14 +40,9 @@ class GlCompositor(
     private var program2d = 0
     private var programOes = 0
 
-    private data class BannerTexTimeline(
-        val frames: List<Pair<Int, Long>>,
-        val totalDurationMs: Long
-    )
-
     private var screenTexId = 0
     private var cameraTexId = 0
-    private val bannerTimelines = mutableMapOf<FrameType, BannerTexTimeline>()
+    private val bannerTexIds = mutableMapOf<FrameType, Int>()
 
     val screenSurfaceTexture: SurfaceTexture
     var cameraSurfaceTexture: SurfaceTexture
@@ -157,15 +152,9 @@ class GlCompositor(
             if (frame != null && frame.visible && banner != null) {
                 val pxW = max(64, (frame.rect.width * outputW).toInt())
                 val pxH = max(64, (frame.rect.height * outputH).toInt())
-                val rendered = BannerBitmapRenderer.renderBannerFrames(context, banner, pxW, pxH)
-                var cumMs = 0L
-                val uploaded = rendered.map { bf ->
-                    val texId = uploadBitmapTexture(bf.bitmap)
-                    bf.bitmap.recycle()
-                    cumMs += bf.delayMs.coerceAtLeast(0)
-                    texId to cumMs
-                }
-                bannerTimelines[type] = BannerTexTimeline(uploaded, cumMs)
+                val bmp = BannerBitmapRenderer.renderBanner(context, banner, pxW, pxH)
+                bannerTexIds[type] = uploadBitmapTexture(bmp)
+                bmp.recycle()
             }
         }
     }
@@ -296,8 +285,8 @@ class GlCompositor(
                 }
 
                 FrameType.BANNER_1, FrameType.BANNER_2 -> {
-                    bannerTimelines[frame.type]?.let { timeline ->
-                        drawBannerFrame(timeline, frame, presentationTimeNs)
+                    bannerTexIds[frame.type]?.let { texId ->
+                        drawBannerFrame(texId, frame)
                     }
                 }
             }
@@ -407,18 +396,7 @@ class GlCompositor(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
-    private fun drawBannerFrame(
-        timeline: BannerTexTimeline,
-        frame: FrameConfig,
-        presentationTimeNs: Long
-    ) {
-        if (timeline.frames.isEmpty()) return
-        val texId = if (timeline.frames.size == 1 || timeline.totalDurationMs <= 0L) {
-            timeline.frames[0].first
-        } else {
-            val loopMs = (presentationTimeNs / 1_000_000L) % timeline.totalDurationMs
-            timeline.frames.firstOrNull { loopMs < it.second }?.first ?: timeline.frames[0].first
-        }
+    private fun drawBannerFrame(texId: Int, frame: FrameConfig) {
         updateQuadBuffer(frame.rect.x, frame.rect.y, frame.rect.width, frame.rect.height)
 
         GLES20.glUseProgram(program2d)
@@ -471,10 +449,8 @@ class GlCompositor(
         runCatching { cameraSurfaceTexture.release() }
 
         val ids = mutableListOf(screenTexId, cameraTexId)
-        bannerTimelines.values.forEach { timeline ->
-            timeline.frames.forEach { (texId, _) -> ids.add(texId) }
-        }
-        bannerTimelines.clear()
+        ids.addAll(bannerTexIds.values)
+        bannerTexIds.clear()
         if (ids.isNotEmpty()) {
             GLES20.glDeleteTextures(ids.size, ids.toIntArray(), 0)
         }

@@ -1,6 +1,7 @@
 package com.streamcast.recorder.ui
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -37,19 +38,8 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
     private var recHeightPx: Int = 180
 
     private val previewHandler = Handler(Looper.getMainLooper())
-    private var previewFrames: List<BannerBitmapRenderer.BannerFrame> = emptyList()
-    private var previewFrameIdx = 0
+    private var currentPreviewBitmap: Bitmap? = null
     private var isPreviewDestroyed = false
-
-    private val gifAnimRunnable = object : Runnable {
-        override fun run() {
-            if (isPreviewDestroyed || _binding == null || previewFrames.size <= 1) return
-            previewFrameIdx = (previewFrameIdx + 1) % previewFrames.size
-            val frame = previewFrames[previewFrameIdx]
-            binding.ivBannerPreview.setImageBitmap(frame.bitmap)
-            previewHandler.postDelayed(this, frame.delayMs.coerceIn(40, 500).toLong())
-        }
-    }
 
     private val refreshPreviewDebounced = Runnable {
         if (!isPreviewDestroyed && _binding != null) {
@@ -120,7 +110,7 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
         renderLivePreview()
 
         binding.btnPickBannerImage.setOnClickListener {
-            pickImageLauncher.launch(arrayOf("image/*"))
+            pickImageLauncher.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
         }
 
         binding.btnClearBannerImage.setOnClickListener {
@@ -145,10 +135,10 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
     private fun handlePickedImage(uri: Uri) {
         val ctx = requireContext()
         val meta = BannerBitmapRenderer.inspectBannerImage(ctx, uri)
-        if (meta == null || (!meta.isGif && !BannerBitmapRenderer.isSupportedMime(meta.mimeType))) {
+        if (meta == null || !BannerBitmapRenderer.isSupportedMime(meta.mimeType)) {
             Toast.makeText(
                 ctx,
-                "Unsupported file. Please choose PNG, JPG, WebP, or GIF.",
+                "Unsupported file. Please choose PNG, JPG, or WebP.",
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -177,7 +167,7 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
     private fun updateAttachmentInfoFromUri() {
         val uriStr = workingBanner.imageUri
         if (uriStr.isNullOrBlank()) {
-            binding.tvBannerImageStatus.text = "No image or GIF selected"
+            binding.tvBannerImageStatus.text = "No image selected"
             binding.tvBannerAspectHint.visibility = View.GONE
             return
         }
@@ -189,10 +179,10 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
             return
         }
 
-        val kind = if (meta.isGif) "Animated GIF" else meta.mimeType.substringAfter('/').uppercase()
+        val formatLabel = meta.mimeType.substringAfter('/').uppercase()
         val dims = if (meta.width > 0 && meta.height > 0) "${meta.width}×${meta.height} px" else "Unknown size"
         val sizeText = BannerBitmapRenderer.formatFileSize(meta.sizeBytes)
-        binding.tvBannerImageStatus.text = "Attached: ${meta.displayName} • $dims • $sizeText • $kind"
+        binding.tvBannerImageStatus.text = "Attached: ${meta.displayName} • $dims • $sizeText • $formatLabel"
 
         if (meta.width > 0 && meta.height > 0) {
             val targetAspect = recWidthPx.toFloat() / recHeightPx.toFloat()
@@ -262,45 +252,33 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
 
     private fun renderLivePreview() {
         if (isPreviewDestroyed || _binding == null) return
-        stopAndRecyclePreviewFrames()
+        recyclePreviewBitmap()
 
-        // Render preview at proportional resolution (capped at 720px long edge for fast UI updates)
         val maxEdge = max(recWidthPx, recHeightPx).coerceAtLeast(1)
         val scale = if (maxEdge > 720) 720f / maxEdge else 1f
         val prevW = (recWidthPx * scale).roundToInt().coerceAtLeast(64)
         val prevH = (recHeightPx * scale).roundToInt().coerceAtLeast(64)
 
-        val frames = BannerBitmapRenderer.renderBannerFrames(
+        val bmp = BannerBitmapRenderer.renderBanner(
             context = requireContext(),
             banner = workingBanner,
             widthPx = prevW,
-            heightPx = prevH,
-            maxGifFrames = 30
+            heightPx = prevH
         )
-        previewFrames = frames
-        previewFrameIdx = 0
-        if (frames.isNotEmpty()) {
-            binding.ivBannerPreview.setImageBitmap(frames[0].bitmap)
-            if (frames.size > 1) {
-                previewHandler.postDelayed(
-                    gifAnimRunnable,
-                    frames[0].delayMs.coerceIn(40, 500).toLong()
-                )
-            }
-        }
+        currentPreviewBitmap = bmp
+        binding.ivBannerPreview.setImageBitmap(bmp)
     }
 
-    private fun stopAndRecyclePreviewFrames() {
-        previewHandler.removeCallbacks(gifAnimRunnable)
+    private fun recyclePreviewBitmap() {
         if (_binding != null) {
             binding.ivBannerPreview.setImageDrawable(null)
         }
-        previewFrames.forEach { frame ->
+        currentPreviewBitmap?.let { bmp ->
             runCatching {
-                if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
+                if (!bmp.isRecycled) bmp.recycle()
             }
         }
-        previewFrames = emptyList()
+        currentPreviewBitmap = null
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -356,7 +334,7 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
     override fun onDestroyView() {
         isPreviewDestroyed = true
         previewHandler.removeCallbacks(refreshPreviewDebounced)
-        stopAndRecyclePreviewFrames()
+        recyclePreviewBitmap()
         super.onDestroyView()
         _binding = null
     }
