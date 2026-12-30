@@ -76,7 +76,7 @@ class MainActivity : AppCompatActivity() {
             refreshSettingsButtons()
             Toast.makeText(this, "Audio permission denied — continuing video-only", Toast.LENGTH_SHORT).show()
         }
-        launchScreenCaptureConsent()
+        checkOverlayAndLaunchCapture()
     }
 
     private val screenCaptureLauncher = registerForActivityResult(
