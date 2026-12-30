@@ -25,6 +25,8 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.media.MediaScannerConnection
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -45,6 +47,8 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.streamcast.recorder.R
+import com.streamcast.recorder.audio.AudioMixerProcessor
+import com.streamcast.recorder.audio.PcmRingBuffer
 import com.streamcast.recorder.capture.FrontCameraController
 import com.streamcast.recorder.gl.GlCompositor
 import com.streamcast.recorder.model.FrameType
@@ -68,6 +72,8 @@ class ScreenCastRecordService : Service() {
     private var audioEncoder: MediaCodec? = null
     private var playbackAudioRecord: AudioRecord? = null
     private var micAudioRecord: AudioRecord? = null
+    private var micNoiseSuppressor: NoiseSuppressor? = null
+    private var micEchoCanceler: AcousticEchoCanceler? = null
     private var mediaMuxer: MediaMuxer? = null
 
     private var glThread: HandlerThread? = null
@@ -103,12 +109,9 @@ class ScreenCastRecordService : Service() {
         val info: MediaCodec.BufferInfo
     )
 
-    // Lock-free-friendly latest-chunk ring queue for mic mixing without blocking playback capture
-    private val micLock = Any()
-    private var latestMicPcm: ByteArray? = null
-    private var latestMicLen = 0
-    private var latestMicSeq = 0L
-    private var consumedMicSeq = 0L
+    private val micRingBuffer = PcmRingBuffer(32768)
+    private var audioMixerProcessor: AudioMixerProcessor? = null
+    private var actualAudioSampleRate = 48000
 
     private var startTimeNs = 0L
     private var pauseStartedNs = 0L
@@ -182,6 +185,7 @@ class ScreenCastRecordService : Service() {
 
             ACTION_RESUME -> {
                 if (isRecording.get() && isPaused.get()) {
+                    micRingBuffer.clear()
                     totalPausedNs += (System.nanoTime() - pauseStartedNs)
                     isPaused.set(false)
                     RecorderStateHolder.update { it.copy(state = RecordingState.RECORDING) }
@@ -479,11 +483,16 @@ class ScreenCastRecordService : Service() {
             return
         }
 
-        val sampleRate = AUDIO_SAMPLE_RATE
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
-        val bufferSize = (minBuf * 4).coerceAtLeast(8192)
+        val minBuf48 = AudioRecord.getMinBufferSize(48000, channelConfig, encoding)
+        val sampleRate = if (minBuf48 > 0) 48000 else 44100
+        actualAudioSampleRate = sampleRate
+        val minBuf = if (sampleRate == 48000) minBuf48 else AudioRecord.getMinBufferSize(44100, channelConfig, encoding)
+        val bufferSize = (minBuf * 4).coerceAtLeast(16384)
+
+        micRingBuffer.clear()
+        audioMixerProcessor = AudioMixerProcessor(sampleRate)
 
         // 1. Internal Screen / Game / Media audio (Android 10+)
         if (layoutConfig.recordScreenAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -516,7 +525,7 @@ class ScreenCastRecordService : Service() {
             }
         }
 
-        // 2. Microphone audio (optional)
+        // 2. Microphone audio (optional) with hardware NS + AEC when available
         if (layoutConfig.recordMic) {
             runCatching {
                 val mic = AudioRecord(
@@ -528,6 +537,7 @@ class ScreenCastRecordService : Service() {
                 )
                 if (mic.state == AudioRecord.STATE_INITIALIZED) {
                     micAudioRecord = mic
+                    attachMicEffects(mic.audioSessionId)
                 } else {
                     mic.release()
                 }
@@ -549,7 +559,7 @@ class ScreenCastRecordService : Service() {
             1
         ).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, AUDIO_BITRATE)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, bufferSize)
         }
         val aEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -559,12 +569,34 @@ class ScreenCastRecordService : Service() {
         expectAudioTrack = true
     }
 
+    private fun attachMicEffects(sessionId: Int) {
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                micNoiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+            }
+        }.onFailure { Log.w(TAG, "NoiseSuppressor init failed", it) }
+
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                micEchoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            }
+        }.onFailure { Log.w(TAG, "AcousticEchoCanceler init failed", it) }
+    }
+
+    private fun releaseMicEffects() {
+        runCatching { micNoiseSuppressor?.release() }
+        micNoiseSuppressor = null
+        runCatching { micEchoCanceler?.release() }
+        micEchoCanceler = null
+    }
+
     private fun startAudioLoops() {
         val aEncoder = audioEncoder ?: return
         val playbackRec = playbackAudioRecord
         val micRec = micAudioRecord
+        val mixer = audioMixerProcessor ?: AudioMixerProcessor(actualAudioSampleRate)
 
-        // If BOTH playback capture and mic are active, read mic on a separate thread so a game stealing mic never blocks internal audio!
+        // When both playback capture and mic are active, MicReaderThread streams sequentially into PcmRingBuffer
         if (playbackRec != null && micRec != null) {
             micReaderThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -573,15 +605,8 @@ class ScreenCastRecordService : Service() {
                     micRec.startRecording()
                     while (isRecording.get() && !isStopping.get()) {
                         val r = micRec.read(micBuf, 0, micBuf.size)
-                        if (r > 0) {
-                            synchronized(micLock) {
-                                if (latestMicPcm == null || latestMicPcm!!.size < r) {
-                                    latestMicPcm = ByteArray(AUDIO_CHUNK_BYTES)
-                                }
-                                System.arraycopy(micBuf, 0, latestMicPcm!!, 0, r)
-                                latestMicLen = r
-                                latestMicSeq++
-                            }
+                        if (r > 0 && !isPaused.get()) {
+                            micRingBuffer.write(micBuf, r)
                         } else if (r < 0) {
                             Thread.sleep(20)
                         }
@@ -610,31 +635,37 @@ class ScreenCastRecordService : Service() {
 
                 while (isRecording.get() && !isStopping.get()) {
                     val read = primaryRec.read(pcmBuf, 0, pcmBuf.size)
-                    if (read > 0 && !isPaused.get()) {
-                        if (usingPlaybackPrimary && micRec != null) {
-                            var micBytes = 0
-                            synchronized(micLock) {
-                                if (latestMicSeq != consumedMicSeq && latestMicPcm != null && latestMicLen > 0) {
-                                    micBytes = latestMicLen.coerceAtMost(read)
-                                    System.arraycopy(latestMicPcm!!, 0, mixMicBuf, 0, micBytes)
-                                    consumedMicSeq = latestMicSeq
-                                }
-                            }
-                            if (micBytes >= 2) {
-                                mixPcm16InPlace(pcmBuf, mixMicBuf, micBytes)
-                            }
+                    if (read > 1 && !isPaused.get()) {
+                        val alignedRead = read and 1.inv()
+                        val micBytes = if (usingPlaybackPrimary && micRec != null) {
+                            micRingBuffer.read(mixMicBuf, alignedRead)
+                        } else {
+                            0
                         }
 
-                        // Sample-accurate monotonic PTS prevents AAC drift / silent drops over long recordings
-                        val ptsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / AUDIO_SAMPLE_RATE
-                        totalSamplesEncoded += (read / 2)
+                        mixer.processAndMix(
+                            gamePcm = pcmBuf,
+                            micPcm = if (usingPlaybackPrimary) mixMicBuf else null,
+                            byteCount = alignedRead,
+                            micBytesAvailable = if (usingPlaybackPrimary) micBytes else alignedRead,
+                            hasGameAudio = usingPlaybackPrimary,
+                            hasMicAudio = (micRec != null)
+                        )
 
-                        val inIdx = aEncoder.dequeueInputBuffer(10_000)
+                        // Drain encoded packets first so an input buffer is ready without drops
+                        drainAudioEncoder(endOfStream = false)
+
+                        val inIdx = aEncoder.dequeueInputBuffer(15_000)
                         if (inIdx >= 0) {
                             val inBuf = aEncoder.getInputBuffer(inIdx)
-                            inBuf?.clear()
-                            inBuf?.put(pcmBuf, 0, read)
-                            aEncoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                            if (inBuf != null) {
+                                inBuf.clear()
+                                val toWrite = alignedRead.coerceAtMost(inBuf.remaining())
+                                inBuf.put(pcmBuf, 0, toWrite)
+                                val ptsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / actualAudioSampleRate
+                                totalSamplesEncoded += (toWrite / 2)
+                                aEncoder.queueInputBuffer(inIdx, 0, toWrite, ptsUs, 0)
+                            }
                         }
                     } else if (read < 0) {
                         Thread.sleep(15)
@@ -643,9 +674,10 @@ class ScreenCastRecordService : Service() {
                 }
 
                 // Signal audio EOS
-                val eosIdx = aEncoder.dequeueInputBuffer(10_000)
+                drainAudioEncoder(endOfStream = false)
+                val eosIdx = aEncoder.dequeueInputBuffer(15_000)
                 if (eosIdx >= 0) {
-                    val eosPtsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / AUDIO_SAMPLE_RATE
+                    val eosPtsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / actualAudioSampleRate
                     aEncoder.queueInputBuffer(
                         eosIdx,
                         0,
@@ -662,10 +694,6 @@ class ScreenCastRecordService : Service() {
             runCatching { primaryRec.stop() }
             runCatching { primaryRec.release() }
         }, "AudioCaptureThread").apply { start() }
-    }
-
-    private fun mixPcm16InPlace(dst: ByteArray, src: ByteArray, byteCount: Int) {
-        ScreenCastRecordService.mixPcm16InPlace(dst, src, byteCount)
     }
 
     private fun drainVideoEncoder(endOfStream: Boolean) {
@@ -818,6 +846,9 @@ class ScreenCastRecordService : Service() {
         micReaderThread = null
         runCatching { audioThread?.join(1500) }
         audioThread = null
+        releaseMicEffects()
+        micRingBuffer.clear()
+        audioMixerProcessor = null
         playbackAudioRecord = null
         micAudioRecord = null
 
@@ -908,6 +939,9 @@ class ScreenCastRecordService : Service() {
         runCatching { micAudioRecord?.stop() }
         runCatching { micAudioRecord?.release() }
         micAudioRecord = null
+        releaseMicEffects()
+        micRingBuffer.clear()
+        audioMixerProcessor = null
         runCatching { videoEncoder?.stop() }
         runCatching { videoEncoder?.release() }
         videoEncoder = null
@@ -1119,8 +1153,8 @@ class ScreenCastRecordService : Service() {
         private const val CHANNEL_SAVED = "streamcast_saved"
         private const val NOTIF_ID_RECORDING = 1001
         private const val NOTIF_ID_SAVED = 1002
-        private const val AUDIO_SAMPLE_RATE = 44100
-        private const val AUDIO_CHUNK_BYTES = 2048
+        private const val AUDIO_CHUNK_BYTES = 2048 // 1024 mono 16-bit samples = 1 AAC-LC frame
+        private const val AUDIO_BITRATE = 192_000
         private const val MAX_PENDING_SAMPLES = 240
 
         const val ACTION_START = "com.streamcast.recorder.START"
@@ -1131,17 +1165,5 @@ class ScreenCastRecordService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_LAYOUT_JSON = "layout_json"
-
-        internal fun mixPcm16InPlace(dst: ByteArray, src: ByteArray, byteCount: Int) {
-            var i = 0
-            while (i + 1 < byteCount) {
-                val a = ((dst[i + 1].toInt() shl 8) or (dst[i].toInt() and 0xFF)).toShort().toInt()
-                val b = ((src[i + 1].toInt() shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
-                val mixed = (a + b).coerceIn(-32768, 32767)
-                dst[i] = (mixed and 0xFF).toByte()
-                dst[i + 1] = ((mixed shr 8) and 0xFF).toByte()
-                i += 2
-            }
-        }
     }
 }

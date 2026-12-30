@@ -1,18 +1,20 @@
 package com.streamcast.recorder
 
+import com.streamcast.recorder.audio.AudioMixerProcessor
+import com.streamcast.recorder.audio.PcmRingBuffer
 import com.streamcast.recorder.gl.GlCompositor
 import com.streamcast.recorder.model.NormalizedRect
 import com.streamcast.recorder.model.StreamLayoutConfig
 import com.streamcast.recorder.model.VideoOrientation
-import com.streamcast.recorder.record.ScreenCastRecordService
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class StreamCastUnitTests {
 
     @Test
     fun cameraRotation_standardSurfaceTexture_portraitAndLandscape() {
-        // Sensor=270 (typical Android front camera), AOSP baseMatrix (no built-in rotation)
         assertEquals(270 to true, GlCompositor.computeCameraRotationAndSwap(false, 270, 0))
         assertEquals(0 to false, GlCompositor.computeCameraRotationAndSwap(false, 270, 90))
         assertEquals(90 to true, GlCompositor.computeCameraRotationAndSwap(false, 270, 180))
@@ -21,7 +23,6 @@ class StreamCastUnitTests {
 
     @Test
     fun cameraRotation_halPreRotatedSurfaceTexture_portraitAndLandscape() {
-        // OEM HAL already rotated buffer to Portrait (0 deg), display rotates 0/90/180/270
         assertEquals(0 to true, GlCompositor.computeCameraRotationAndSwap(true, 270, 0))
         assertEquals(270 to false, GlCompositor.computeCameraRotationAndSwap(true, 270, 90))
         assertEquals(180 to true, GlCompositor.computeCameraRotationAndSwap(true, 270, 180))
@@ -48,23 +49,79 @@ class StreamCastUnitTests {
     }
 
     @Test
-    fun pcm16Mix_clampsWithoutOverflow() {
-        // Sample 0: 25000 + 20000 -> clamped to 32767
-        // Sample 1: -25000 + -20000 -> clamped to -32768
-        val dst = byteArrayOf(
-            (25000 and 0xFF).toByte(), ((25000 shr 8) and 0xFF).toByte(),
-            (-25000 and 0xFF).toByte(), ((-25000 shr 8) and 0xFF).toByte()
-        )
-        val src = byteArrayOf(
-            (20000 and 0xFF).toByte(), ((20000 shr 8) and 0xFF).toByte(),
-            (-20000 and 0xFF).toByte(), ((-20000 shr 8) and 0xFF).toByte()
-        )
-        ScreenCastRecordService.mixPcm16InPlace(dst, src, 4)
+    fun pcmRingBuffer_streamsContinuouslyAcrossWrapAround() {
+        val ring = PcmRingBuffer(capacityBytes = 8192)
+        val chunk = ByteArray(2048)
 
-        val out0 = ((dst[1].toInt() shl 8) or (dst[0].toInt() and 0xFF)).toShort().toInt()
-        val out1 = ((dst[3].toInt() shl 8) or (dst[2].toInt() and 0xFF)).toShort().toInt()
-        assertEquals(32767, out0)
-        assertEquals(-32768, out1)
+        // Write 3 chunks (6144 bytes > 4096 prime threshold) with sequential sample IDs
+        for (c in 0 until 3) {
+            for (i in 0 until 1024) {
+                val sample = (c * 1024 + i).toShort().toInt()
+                chunk[i * 2] = (sample and 0xFF).toByte()
+                chunk[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
+            }
+            ring.write(chunk, chunk.size)
+        }
+
+        // Read 3 chunks back and verify zero dropped or out-of-order samples
+        val out = ByteArray(2048)
+        for (c in 0 until 3) {
+            val read = ring.read(out, out.size)
+            assertEquals(2048, read)
+            for (i in 0 until 1024) {
+                val expected = (c * 1024 + i).toShort()
+                val actual = ((out[i * 2 + 1].toInt() shl 8) or (out[i * 2].toInt() and 0xFF)).toShort()
+                assertEquals(expected, actual)
+            }
+        }
+    }
+
+    @Test
+    fun softLimiter_compressesLoudPeaksWithoutHardWrap() {
+        val normal = AudioMixerProcessor.softLimit(12000f)
+        assertEquals(12000, normal)
+
+        val peakPos = AudioMixerProcessor.softLimit(45000f)
+        assertTrue(peakPos in 26215..32767)
+
+        val peakNeg = AudioMixerProcessor.softLimit(-45000f)
+        assertTrue(peakNeg in -32767..-26215)
+    }
+
+    @Test
+    fun audioMixer_ducksGameAudioSmoothlyWhenVoiceActive() {
+        val mixer = AudioMixerProcessor(48000)
+        val bytes = 2048
+        val loudGame = ByteArray(bytes)
+        val voice = ByteArray(bytes)
+
+        // Fill game with constant 10000 amplitude and voice with alternating 4000 amplitude (~400Hz tone)
+        for (i in 0 until bytes / 2) {
+            val g = 10000
+            loudGame[i * 2] = (g and 0xFF).toByte()
+            loudGame[i * 2 + 1] = ((g shr 8) and 0xFF).toByte()
+
+            val v = if ((i / 60) % 2 == 0) 4000 else -4000
+            voice[i * 2] = (v and 0xFF).toByte()
+            voice[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+
+        // Run several frames so ducking envelope settles smoothly without clipping
+        repeat(12) {
+            val gameCopy = loudGame.copyOf()
+            mixer.processAndMix(
+                gamePcm = gameCopy,
+                micPcm = voice,
+                byteCount = bytes,
+                micBytesAvailable = bytes,
+                hasGameAudio = true,
+                hasMicAudio = true
+            )
+            for (i in 0 until bytes / 2) {
+                val sample = ((gameCopy[i * 2 + 1].toInt() shl 8) or (gameCopy[i * 2].toInt() and 0xFF)).toShort().toInt()
+                assertTrue("Sample should stay well below hard clip", abs(sample) < 32767)
+            }
+        }
     }
 
     @Test
