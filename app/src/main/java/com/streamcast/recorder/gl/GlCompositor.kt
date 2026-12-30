@@ -1,0 +1,488 @@
+package com.streamcast.recorder.gl
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.SurfaceTexture
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLUtils
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
+import com.streamcast.recorder.model.FrameConfig
+import com.streamcast.recorder.model.FrameType
+import com.streamcast.recorder.model.ScaleMode
+import com.streamcast.recorder.model.StreamLayoutConfig
+import com.streamcast.recorder.util.BannerBitmapRenderer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+
+class GlCompositor(
+    private val context: Context,
+    private val layoutConfig: StreamLayoutConfig,
+    encoderInputSurface: Surface
+) {
+    private val outputW = layoutConfig.outputWidth()
+    private val outputH = layoutConfig.outputHeight()
+
+    private val eglCore = EglCore()
+    private val eglSurface: EGLSurface = eglCore.createWindowSurface(encoderInputSurface)
+
+    private var program2d = 0
+    private var programOes = 0
+
+    private var screenTexId = 0
+    private var cameraTexId = 0
+    private val bannerTexIds = mutableMapOf<FrameType, Int>()
+
+    val screenSurfaceTexture: SurfaceTexture
+    val cameraSurfaceTexture: SurfaceTexture
+    val screenSurface: Surface
+    val cameraSurface: Surface
+
+    private val screenMatrix = FloatArray(16)
+    private val cameraMatrix = FloatArray(16)
+    private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val workMatrix = FloatArray(16)
+
+    @Volatile
+    var screenSourceWidth: Int = outputW
+
+    @Volatile
+    var screenSourceHeight: Int = outputH
+
+    @Volatile
+    var cameraSourceWidth: Int = 1280
+
+    @Volatile
+    var cameraSourceHeight: Int = 720
+
+    @Volatile
+    var cameraRotationDeg: Int = 0
+
+    @Volatile
+    var hasCameraFrame: Boolean = false
+
+    @Volatile
+    var hasScreenFrame: Boolean = false
+
+    private val screenFramePending = AtomicBoolean(false)
+    private val cameraFramePending = AtomicBoolean(false)
+
+    private val quadCoords = floatArrayOf(
+        -1f, 1f,   // top-left
+        -1f, -1f,  // bottom-left
+        1f, 1f,    // top-right
+        1f, -1f    // bottom-right
+    )
+
+    // Standard GL texture coords (bottom-left = 0,0) for SurfaceTexture.getTransformMatrix
+    private val oesTexCoords = floatArrayOf(
+        0f, 1f,
+        0f, 0f,
+        1f, 1f,
+        1f, 0f
+    )
+
+    // Top-left = 0,0 for Bitmap uploaded via GLUtils.texImage2D
+    private val bitmapTexCoords = floatArrayOf(
+        0f, 0f,
+        0f, 1f,
+        1f, 0f,
+        1f, 1f
+    )
+
+    private val vertexBuffer: FloatBuffer = createFloatBuffer(quadCoords)
+    private val oesTexBuffer: FloatBuffer = createFloatBuffer(oesTexCoords)
+    private val bitmapTexBuffer: FloatBuffer = createFloatBuffer(bitmapTexCoords)
+
+    init {
+        eglCore.makeCurrent(eglSurface)
+        Matrix.setIdentityM(screenMatrix, 0)
+        Matrix.setIdentityM(cameraMatrix, 0)
+
+        program2d = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_2D)
+        programOes = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_OES)
+
+        screenTexId = createExternalTexture()
+        cameraTexId = createExternalTexture()
+
+        val glLooper = Looper.myLooper()
+        val listenerHandler = if (glLooper != null) Handler(glLooper) else null
+
+        screenSurfaceTexture = SurfaceTexture(screenTexId).apply {
+            setDefaultBufferSize(outputW, outputH)
+            setOnFrameAvailableListener({ screenFramePending.set(true) }, listenerHandler)
+        }
+        cameraSurfaceTexture = SurfaceTexture(cameraTexId).apply {
+            setDefaultBufferSize(1280, 720)
+            setOnFrameAvailableListener({ cameraFramePending.set(true) }, listenerHandler)
+        }
+
+        screenSurface = Surface(screenSurfaceTexture)
+        cameraSurface = Surface(cameraSurfaceTexture)
+
+        uploadBannerTextures()
+    }
+
+    private fun uploadBannerTextures() {
+        listOf(FrameType.BANNER_1, FrameType.BANNER_2).forEach { type ->
+            val frame = layoutConfig.frames[type]
+            val banner = layoutConfig.banners[type]
+            if (frame != null && frame.visible && banner != null) {
+                val pxW = max(64, (frame.rect.width * outputW).toInt())
+                val pxH = max(64, (frame.rect.height * outputH).toInt())
+                val bmp = BannerBitmapRenderer.renderBanner(context, banner, pxW, pxH)
+                bannerTexIds[type] = uploadBitmapTexture(bmp)
+                bmp.recycle()
+            }
+        }
+    }
+
+    fun updateAvailableTextures() {
+        eglCore.makeCurrent(eglSurface)
+        consumePendingFrames()
+    }
+
+    private fun consumePendingFrames() {
+        if (screenFramePending.compareAndSet(true, false)) {
+            runCatching {
+                screenSurfaceTexture.updateTexImage()
+                screenSurfaceTexture.getTransformMatrix(screenMatrix)
+                hasScreenFrame = true
+            }
+        }
+        if (cameraFramePending.compareAndSet(true, false)) {
+            runCatching {
+                cameraSurfaceTexture.updateTexImage()
+                cameraSurfaceTexture.getTransformMatrix(cameraMatrix)
+                hasCameraFrame = true
+            }
+        }
+    }
+
+    fun renderFrame(presentationTimeNs: Long) {
+        eglCore.makeCurrent(eglSurface)
+        consumePendingFrames()
+
+        val bg = layoutConfig.canvasBgColor
+        GLES20.glViewport(0, 0, outputW, outputH)
+        GLES20.glClearColor(
+            Color.red(bg) / 255f,
+            Color.green(bg) / 255f,
+            Color.blue(bg) / 255f,
+            1f
+        )
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+        val ordered = layoutConfig.sortedVisibleFrames()
+        for (frame in ordered) {
+            when (frame.type) {
+                FrameType.SCREEN -> {
+                    if (hasScreenFrame) {
+                        drawExternalFrame(
+                            texId = screenTexId,
+                            baseMatrix = screenMatrix,
+                            frame = frame,
+                            srcW = screenSourceWidth,
+                            srcH = screenSourceHeight,
+                            rotationDeg = 0,
+                            mirror = false
+                        )
+                    }
+                }
+
+                FrameType.CAMERA -> {
+                    if (hasCameraFrame) {
+                        drawExternalFrame(
+                            texId = cameraTexId,
+                            baseMatrix = cameraMatrix,
+                            frame = frame,
+                            srcW = cameraSourceWidth,
+                            srcH = cameraSourceHeight,
+                            rotationDeg = cameraRotationDeg,
+                            mirror = layoutConfig.mirrorFrontCamera
+                        )
+                    }
+                }
+
+                FrameType.BANNER_1, FrameType.BANNER_2 -> {
+                    bannerTexIds[frame.type]?.let { texId ->
+                        drawBannerFrame(texId, frame)
+                    }
+                }
+            }
+        }
+
+        eglCore.setPresentationTime(eglSurface, presentationTimeNs)
+        eglCore.swapBuffers(eglSurface)
+    }
+
+    private fun drawExternalFrame(
+        texId: Int,
+        baseMatrix: FloatArray,
+        frame: FrameConfig,
+        srcW: Int,
+        srcH: Int,
+        rotationDeg: Int,
+        mirror: Boolean
+    ) {
+        val dstPxW = frame.rect.width * outputW
+        val dstPxH = frame.rect.height * outputH
+        val rotSwapped = (rotationDeg == 90 || rotationDeg == 270)
+        val effSrcW = if (rotSwapped) srcH.toFloat() else srcW.toFloat()
+        val effSrcH = if (rotSwapped) srcW.toFloat() else srcH.toFloat()
+
+        val srcAspect = effSrcW / effSrcH.coerceAtLeast(1f)
+        val dstAspect = dstPxW / dstPxH.coerceAtLeast(1f)
+
+        var quadX = frame.rect.x
+        var quadY = frame.rect.y
+        var quadW = frame.rect.width
+        var quadH = frame.rect.height
+
+        var cropScaleU = 1f
+        var cropScaleV = 1f
+
+        if (frame.scaleMode == ScaleMode.FIT) {
+            if (srcAspect > dstAspect) {
+                val fittedH = quadW * (outputW / outputH.toFloat()) / srcAspect
+                val delta = (quadH - fittedH) / 2f
+                quadY += delta
+                quadH = fittedH
+            } else {
+                val fittedW = quadH * (outputH / outputW.toFloat()) * srcAspect
+                val delta = (quadW - fittedW) / 2f
+                quadX += delta
+                quadW = fittedW
+            }
+        } else {
+            if (srcAspect > dstAspect) {
+                cropScaleU = dstAspect / srcAspect
+            } else {
+                cropScaleV = srcAspect / dstAspect
+            }
+        }
+
+        updateQuadBuffer(quadX, quadY, quadW, quadH)
+
+        // Build texture transform around (0.5, 0.5) before applying SurfaceTexture's baseMatrix
+        val userTexMat = FloatArray(16)
+        Matrix.setIdentityM(userTexMat, 0)
+        Matrix.translateM(userTexMat, 0, 0.5f, 0.5f, 0f)
+        if (rotationDeg != 0) {
+            Matrix.rotateM(userTexMat, 0, rotationDeg.toFloat(), 0f, 0f, 1f)
+        }
+        if (mirror) {
+            Matrix.scaleM(userTexMat, 0, -1f, 1f, 1f)
+        }
+        Matrix.scaleM(userTexMat, 0, cropScaleU, cropScaleV, 1f)
+        Matrix.translateM(userTexMat, 0, -0.5f, -0.5f, 0f)
+
+        Matrix.multiplyMM(workMatrix, 0, baseMatrix, 0, userTexMat, 0)
+
+        GLES20.glUseProgram(programOes)
+        val posHandle = GLES20.glGetAttribLocation(programOes, "aPosition")
+        val texHandle = GLES20.glGetAttribLocation(programOes, "aTexCoord")
+        val matHandle = GLES20.glGetUniformLocation(programOes, "uTexMatrix")
+        val samplerHandle = GLES20.glGetUniformLocation(programOes, "uTexture")
+
+        GLES20.glEnableVertexAttribArray(posHandle)
+        GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        GLES20.glEnableVertexAttribArray(texHandle)
+        GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, oesTexBuffer)
+
+        GLES20.glUniformMatrix4fv(matHandle, 1, false, workMatrix, 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+        GLES20.glUniform1i(samplerHandle, 0)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(posHandle)
+        GLES20.glDisableVertexAttribArray(texHandle)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+    }
+
+    private fun drawBannerFrame(texId: Int, frame: FrameConfig) {
+        updateQuadBuffer(frame.rect.x, frame.rect.y, frame.rect.width, frame.rect.height)
+
+        GLES20.glUseProgram(program2d)
+        val posHandle = GLES20.glGetAttribLocation(program2d, "aPosition")
+        val texHandle = GLES20.glGetAttribLocation(program2d, "aTexCoord")
+        val matHandle = GLES20.glGetUniformLocation(program2d, "uTexMatrix")
+        val samplerHandle = GLES20.glGetUniformLocation(program2d, "uTexture")
+
+        GLES20.glEnableVertexAttribArray(posHandle)
+        GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        GLES20.glEnableVertexAttribArray(texHandle)
+        GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, bitmapTexBuffer)
+
+        GLES20.glUniformMatrix4fv(matHandle, 1, false, identityMatrix, 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glUniform1i(samplerHandle, 0)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(posHandle)
+        GLES20.glDisableVertexAttribArray(texHandle)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    private fun updateQuadBuffer(x: Float, y: Float, w: Float, h: Float) {
+        val left = x * 2f - 1f
+        val right = (x + w) * 2f - 1f
+        val top = 1f - y * 2f
+        val bottom = 1f - (y + h) * 2f
+
+        quadCoords[0] = left; quadCoords[1] = top
+        quadCoords[2] = left; quadCoords[3] = bottom
+        quadCoords[4] = right; quadCoords[5] = top
+        quadCoords[6] = right; quadCoords[7] = bottom
+
+        vertexBuffer.position(0)
+        vertexBuffer.put(quadCoords)
+        vertexBuffer.position(0)
+    }
+
+    fun release() {
+        runCatching { screenSurface.release() }
+        runCatching { cameraSurface.release() }
+        runCatching { screenSurfaceTexture.release() }
+        runCatching { cameraSurfaceTexture.release() }
+
+        val ids = mutableListOf(screenTexId, cameraTexId)
+        ids.addAll(bannerTexIds.values)
+        if (ids.isNotEmpty()) {
+            GLES20.glDeleteTextures(ids.size, ids.toIntArray(), 0)
+        }
+        if (program2d != 0) GLES20.glDeleteProgram(program2d)
+        if (programOes != 0) GLES20.glDeleteProgram(programOes)
+
+        eglCore.releaseSurface(eglSurface)
+        eglCore.release()
+    }
+
+    private fun createExternalTexture(): Int {
+        val tex = IntArray(1)
+        GLES20.glGenTextures(1, tex, 0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex[0])
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        return tex[0]
+    }
+
+    private fun uploadBitmapTexture(bitmap: Bitmap): Int {
+        val tex = IntArray(1)
+        GLES20.glGenTextures(1, tex, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        return tex[0]
+    }
+
+    private fun createProgram(vertexSrc: String, fragmentSrc: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexSrc)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        check(linkStatus[0] == GLES20.GL_TRUE) {
+            "Could not link GL program: ${GLES20.glGetProgramInfoLog(program)}"
+        }
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        return program
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, src)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        check(compiled[0] == GLES20.GL_TRUE) {
+            "Could not compile shader: ${GLES20.glGetShaderInfoLog(shader)}"
+        }
+        return shader
+    }
+
+    private fun createFloatBuffer(data: FloatArray): FloatBuffer {
+        return ByteBuffer.allocateDirect(data.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(data)
+                position(0)
+            }
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec4 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTexMatrix * aTexCoord).xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER_2D = """
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+
+        private const val FRAGMENT_SHADER_OES = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+    }
+}

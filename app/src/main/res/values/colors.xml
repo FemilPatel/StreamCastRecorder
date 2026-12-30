@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#0F1117</color>
+    <color name="surface_dark">#181B24</color>
+    <color name="surface_card">#202430</color>
+    <color name="border_subtle">#2D3343</color>
+    <color name="text_primary">#F3F4F6</color>
+    <color name="text_secondary">#9CA3AF</color>
+    <color name="accent_blue">#3B82F6</color>
+    <color name="accent_red">#EF4444</color>
+    <color name="accent_green">#22C55E</color>
+    <color name="frame_screen">#84CC16</color>
+    <color name="frame_camera">#22C55E</color>
+    <color name="frame_banner">#EF4444</color>
+</resources>

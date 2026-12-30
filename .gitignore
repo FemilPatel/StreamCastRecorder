@@ -1,0 +1,28 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+
+# Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local environment & signing
+local.properties
+*.jks
+*.keystore
+
+# Built artifacts
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# OS & Logs
+.DS_Store
+*.log
+hs_err_pid*
