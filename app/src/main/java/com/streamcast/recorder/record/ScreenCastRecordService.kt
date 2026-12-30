@@ -665,15 +665,7 @@ class ScreenCastRecordService : Service() {
     }
 
     private fun mixPcm16InPlace(dst: ByteArray, src: ByteArray, byteCount: Int) {
-        var i = 0
-        while (i + 1 < byteCount) {
-            val a = ((dst[i + 1].toInt() shl 8) or (dst[i].toInt() and 0xFF)).toShort().toInt()
-            val b = ((src[i + 1].toInt() shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
-            val mixed = (a + b).coerceIn(-32768, 32767)
-            dst[i] = (mixed and 0xFF).toByte()
-            dst[i + 1] = ((mixed shr 8) and 0xFF).toByte()
-            i += 2
-        }
+        ScreenCastRecordService.mixPcm16InPlace(dst, src, byteCount)
     }
 
     private fun drainVideoEncoder(endOfStream: Boolean) {
@@ -1139,5 +1131,17 @@ class ScreenCastRecordService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_LAYOUT_JSON = "layout_json"
+
+        internal fun mixPcm16InPlace(dst: ByteArray, src: ByteArray, byteCount: Int) {
+            var i = 0
+            while (i + 1 < byteCount) {
+                val a = ((dst[i + 1].toInt() shl 8) or (dst[i].toInt() and 0xFF)).toShort().toInt()
+                val b = ((src[i + 1].toInt() shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
+                val mixed = (a + b).coerceIn(-32768, 32767)
+                dst[i] = (mixed and 0xFF).toByte()
+                dst[i + 1] = ((mixed shr 8) and 0xFF).toByte()
+                i += 2
+            }
+        }
     }
 }

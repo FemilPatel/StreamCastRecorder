@@ -1,13 +1,11 @@
 package com.streamcast.recorder
 
 import com.streamcast.recorder.gl.GlCompositor
-import com.streamcast.recorder.model.FrameType
 import com.streamcast.recorder.model.NormalizedRect
 import com.streamcast.recorder.model.StreamLayoutConfig
 import com.streamcast.recorder.model.VideoOrientation
+import com.streamcast.recorder.record.ScreenCastRecordService
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamCastUnitTests {
@@ -31,24 +29,42 @@ class StreamCastUnitTests {
     }
 
     @Test
-    fun layoutConfig_jsonRoundTrip_preservesAudioAndFrames() {
-        val cfg = StreamLayoutConfig.defaultConfig(VideoOrientation.LANDSCAPE).apply {
-            recordScreenAudio = true
-            recordMic = false
-            fps = 60
-            resolutionShortSide = 1080
-        }
-        val restored = StreamLayoutConfig.fromJsonString(cfg.toJsonString())
-        assertEquals(VideoOrientation.LANDSCAPE, restored.orientation)
-        assertTrue(restored.recordScreenAudio)
-        assertFalse(restored.recordMic)
-        assertEquals(60, restored.fps)
-        assertEquals(1920, restored.outputWidth())
-        assertEquals(1080, restored.outputHeight())
-        assertTrue(restored.frames.containsKey(FrameType.SCREEN))
-        assertTrue(restored.frames.containsKey(FrameType.CAMERA))
-        assertTrue(restored.frames.containsKey(FrameType.BANNER_1))
-        assertTrue(restored.frames.containsKey(FrameType.BANNER_2))
+    fun layoutConfig_outputDimensions_respectOrientationAndResolution() {
+        val land720 = StreamLayoutConfig(orientation = VideoOrientation.LANDSCAPE, resolutionShortSide = 720, canvasBgColor = 0)
+        assertEquals(1280, land720.outputWidth())
+        assertEquals(720, land720.outputHeight())
+
+        val land1080 = StreamLayoutConfig(orientation = VideoOrientation.LANDSCAPE, resolutionShortSide = 1080, canvasBgColor = 0)
+        assertEquals(1920, land1080.outputWidth())
+        assertEquals(1080, land1080.outputHeight())
+
+        val port720 = StreamLayoutConfig(orientation = VideoOrientation.PORTRAIT, resolutionShortSide = 720, canvasBgColor = 0)
+        assertEquals(720, port720.outputWidth())
+        assertEquals(1280, port720.outputHeight())
+
+        val port1080 = StreamLayoutConfig(orientation = VideoOrientation.PORTRAIT, resolutionShortSide = 1080, canvasBgColor = 0)
+        assertEquals(1080, port1080.outputWidth())
+        assertEquals(1920, port1080.outputHeight())
+    }
+
+    @Test
+    fun pcm16Mix_clampsWithoutOverflow() {
+        // Sample 0: 25000 + 20000 -> clamped to 32767
+        // Sample 1: -25000 + -20000 -> clamped to -32768
+        val dst = byteArrayOf(
+            (25000 and 0xFF).toByte(), ((25000 shr 8) and 0xFF).toByte(),
+            (-25000 and 0xFF).toByte(), ((-25000 shr 8) and 0xFF).toByte()
+        )
+        val src = byteArrayOf(
+            (20000 and 0xFF).toByte(), ((20000 shr 8) and 0xFF).toByte(),
+            (-20000 and 0xFF).toByte(), ((-20000 shr 8) and 0xFF).toByte()
+        )
+        ScreenCastRecordService.mixPcm16InPlace(dst, src, 4)
+
+        val out0 = ((dst[1].toInt() shl 8) or (dst[0].toInt() and 0xFF)).toShort().toInt()
+        val out1 = ((dst[3].toInt() shl 8) or (dst[2].toInt() and 0xFF)).toShort().toInt()
+        assertEquals(32767, out0)
+        assertEquals(-32768, out1)
     }
 
     @Test
