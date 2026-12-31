@@ -6,10 +6,6 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -37,15 +33,8 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
     private var recWidthPx: Int = 640
     private var recHeightPx: Int = 180
 
-    private val previewHandler = Handler(Looper.getMainLooper())
     private var currentPreviewBitmap: Bitmap? = null
     private var isPreviewDestroyed = false
-
-    private val refreshPreviewDebounced = Runnable {
-        if (!isPreviewDestroyed && _binding != null) {
-            renderLivePreview()
-        }
-    }
 
     private val pickImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -69,13 +58,15 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
             BannerConfig.fromJson(JSONObject(savedJson))
         } else {
             BannerConfig(
-                "CHANNEL",
+                "",
                 "",
                 Color.parseColor("#181B24"),
                 Color.WHITE,
                 Color.parseColor("#EF4444")
             )
         }
+        workingBanner.title = ""
+        workingBanner.subtitle = ""
     }
 
     override fun onCreateView(
@@ -98,16 +89,16 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
         binding.tvPreviewHeader.text = "Live Preview ($recWidthPx × $recHeightPx px)"
 
         sizePreviewContainerToAspect()
-
-        binding.etBannerTitle.setText(workingBanner.title)
-        binding.etBannerSubtitle.setText(workingBanner.subtitle)
-        binding.sliderTextSize.value = workingBanner.textSizeSp.coerceIn(12f, 34f)
         binding.switchBorder.isChecked = workingBanner.showBorder
 
         updateAttachmentInfoFromUri()
         setupColorSwatches()
-        setupLiveListeners()
         renderLivePreview()
+
+        binding.switchBorder.setOnCheckedChangeListener { _, isChecked ->
+            workingBanner.showBorder = isChecked
+            renderLivePreview()
+        }
 
         binding.btnPickBannerImage.setOnClickListener {
             pickImageLauncher.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
@@ -120,7 +111,9 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
         }
 
         binding.btnSaveBanner.setOnClickListener {
-            syncFieldsFromUi()
+            workingBanner.title = ""
+            workingBanner.subtitle = ""
+            workingBanner.showBorder = binding.switchBorder.isChecked
             parentFragmentManager.setFragmentResult(
                 REQUEST_KEY,
                 bundleOf(
@@ -188,11 +181,10 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
             val targetAspect = recWidthPx.toFloat() / recHeightPx.toFloat()
             val imgAspect = meta.width.toFloat() / meta.height.toFloat()
             val diff = abs(targetAspect - imgAspect) / max(targetAspect, imgAspect)
-            val hasText = workingBanner.title.isNotBlank() || workingBanner.subtitle.isNotBlank()
-            if (!hasText && diff > 0.35f) {
+            if (diff > 0.25f) {
                 binding.tvBannerAspectHint.text =
-                    "Tip: Uploaded ratio (${BannerBitmapRenderer.formatAspectRatio(meta.width, meta.height)}) " +
-                        "differs from banner frame ($recWidthPx×$recHeightPx) and will be center-cropped."
+                    "Note: Full image will fit inside ($recWidthPx×$recHeightPx) keeping its original " +
+                        "${BannerBitmapRenderer.formatAspectRatio(meta.width, meta.height)} ratio."
                 binding.tvBannerAspectHint.visibility = View.VISIBLE
             } else {
                 binding.tvBannerAspectHint.visibility = View.GONE
@@ -220,34 +212,6 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
         lp.width = drawW.roundToInt()
         lp.height = drawH.roundToInt()
         binding.ivBannerPreview.layoutParams = lp
-    }
-
-    private fun setupLiveListeners() {
-        val watcher = object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                syncFieldsFromUi()
-                scheduleDebouncedPreview()
-            }
-        }
-        binding.etBannerTitle.addTextChangedListener(watcher)
-        binding.etBannerSubtitle.addTextChangedListener(watcher)
-
-        binding.sliderTextSize.addOnChangeListener { _, value, _ ->
-            workingBanner.textSizeSp = value
-            scheduleDebouncedPreview()
-        }
-
-        binding.switchBorder.setOnCheckedChangeListener { _, isChecked ->
-            workingBanner.showBorder = isChecked
-            renderLivePreview()
-        }
-    }
-
-    private fun scheduleDebouncedPreview() {
-        previewHandler.removeCallbacks(refreshPreviewDebounced)
-        previewHandler.postDelayed(refreshPreviewDebounced, 120L)
     }
 
     private fun renderLivePreview() {
@@ -284,16 +248,9 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (_binding != null) {
-            syncFieldsFromUi()
+            workingBanner.showBorder = binding.switchBorder.isChecked
         }
         outState.putString(STATE_BANNER_JSON, workingBanner.toJson().toString())
-    }
-
-    private fun syncFieldsFromUi() {
-        workingBanner.title = binding.etBannerTitle.text?.toString()?.trim().orEmpty()
-        workingBanner.subtitle = binding.etBannerSubtitle.text?.toString()?.trim().orEmpty()
-        workingBanner.textSizeSp = binding.sliderTextSize.value
-        workingBanner.showBorder = binding.switchBorder.isChecked
     }
 
     private fun setupColorSwatches() {
@@ -333,7 +290,6 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
 
     override fun onDestroyView() {
         isPreviewDestroyed = true
-        previewHandler.removeCallbacks(refreshPreviewDebounced)
         recyclePreviewBitmap()
         super.onDestroyView()
         _binding = null

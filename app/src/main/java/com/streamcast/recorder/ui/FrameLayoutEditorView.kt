@@ -2,12 +2,14 @@ package com.streamcast.recorder.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -18,6 +20,7 @@ import com.streamcast.recorder.model.FrameConfig
 import com.streamcast.recorder.model.FrameType
 import com.streamcast.recorder.model.StreamLayoutConfig
 import com.streamcast.recorder.model.VideoOrientation
+import com.streamcast.recorder.util.BannerBitmapRenderer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -55,6 +58,9 @@ class FrameLayoutEditorView @JvmOverloads constructor(
     private val handleHitRadius = 24f * density
     private val snapThreshold = 0.018f
     private val minFrameSize = 0.08f
+
+    private val bannerBitmapCache = mutableMapOf<FrameType, Pair<String, Bitmap?>>()
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     private var dragMode = DragMode.NONE
     private var activeType: FrameType? = null
@@ -213,22 +219,40 @@ class FrameLayoutEditorView @JvmOverloads constructor(
                 frameFillPaint.color = banner?.backgroundColor ?: Color.parseColor("#181B24")
                 canvas.drawRect(r, frameFillPaint)
 
+                val imageUri = banner?.imageUri
+                val previewBmp = getCachedBannerBitmap(frame.type, imageUri)
+                if (previewBmp != null && !previewBmp.isRecycled) {
+                    val strokePx = (if (isSelected) 3f else 2f) * density
+                    val fit = BannerBitmapRenderer.computeFitBounds(
+                        srcWidth = previewBmp.width,
+                        srcHeight = previewBmp.height,
+                        dstLeft = r.left + strokePx,
+                        dstTop = r.top + strokePx,
+                        dstRight = r.right - strokePx,
+                        dstBottom = r.bottom - strokePx
+                    )
+                    canvas.save()
+                    canvas.clipRect(r)
+                    canvas.drawBitmap(
+                        previewBmp,
+                        null,
+                        RectF(fit.left, fit.top, fit.right, fit.bottom),
+                        bitmapPaint
+                    )
+                    canvas.restore()
+                } else {
+                    titleTextPaint.color = Color.parseColor("#CBD5E1")
+                    drawCenteredLabel(
+                        canvas,
+                        r,
+                        "${frame.type.label}\nTap Edit to upload image",
+                        titleTextPaint
+                    )
+                }
+
                 frameBorderPaint.color = if (isSelected) Color.WHITE else (banner?.accentColor ?: frame.type.defaultColor)
                 frameBorderPaint.strokeWidth = (if (isSelected) 3f else 2f) * density
                 canvas.drawRect(r, frameBorderPaint)
-
-                val text = buildString {
-                    append(banner?.title?.ifBlank { frame.type.label } ?: frame.type.label)
-                    if (!banner?.subtitle.isNullOrBlank()) {
-                        append("\n")
-                        append(banner?.subtitle)
-                    }
-                    if (!banner?.imageUri.isNullOrBlank()) {
-                        append("\n[Image Attached]")
-                    }
-                }
-                titleTextPaint.color = banner?.textColor ?: Color.WHITE
-                drawCenteredLabel(canvas, r, text, titleTextPaint)
             }
 
             FrameType.SCREEN -> {
@@ -507,6 +531,31 @@ class FrameLayoutEditorView @JvmOverloads constructor(
             }
         }
         return edges
+    }
+
+    private fun getCachedBannerBitmap(type: FrameType, uriStr: String?): Bitmap? {
+        if (uriStr.isNullOrBlank()) {
+            bannerBitmapCache.remove(type)?.second?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            return null
+        }
+        val existing = bannerBitmapCache[type]
+        if (existing != null && existing.first == uriStr && existing.second?.isRecycled != true) {
+            return existing.second
+        }
+        existing?.second?.let { bmp -> if (!bmp.isRecycled) bmp.recycle() }
+        val loaded = BannerBitmapRenderer.loadScaledBitmap(context, Uri.parse(uriStr), 720, 720)
+        bannerBitmapCache[type] = uriStr to loaded
+        return loaded
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        bannerBitmapCache.values.forEach { (_, bmp) ->
+            if (bmp != null && !bmp.isRecycled) bmp.recycle()
+        }
+        bannerBitmapCache.clear()
     }
 
     private fun findNearestSnap(value: Float, candidates: List<Float>): Float? {

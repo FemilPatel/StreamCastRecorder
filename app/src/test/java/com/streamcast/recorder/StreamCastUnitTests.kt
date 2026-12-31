@@ -142,6 +142,37 @@ class StreamCastUnitTests {
     }
 
     @Test
+    fun bannerFitBounds_preservesAspectRatioWithoutCropping() {
+        // Wide banner image (2000x200, 10:1) inside 1101x144 (7.65:1) box
+        val wideFit = BannerBitmapRenderer.computeFitBounds(
+            srcWidth = 2000,
+            srcHeight = 200,
+            dstLeft = 0f,
+            dstTop = 0f,
+            dstRight = 1101f,
+            dstBottom = 144f
+        )
+        assertEquals(1101f, wideFit.width, 0.01f)
+        assertEquals(110.1f, wideFit.height, 0.05f)
+        assertEquals(10.0f, wideFit.width / wideFit.height, 0.01f)
+        assertTrue(wideFit.left >= 0f && wideFit.top >= 0f && wideFit.right <= 1101f && wideFit.bottom <= 144f)
+
+        // Tall banner image (200x1000, 1:5) inside 179x562 box
+        val tallFit = BannerBitmapRenderer.computeFitBounds(
+            srcWidth = 200,
+            srcHeight = 1000,
+            dstLeft = 4f,
+            dstTop = 4f,
+            dstRight = 175f,
+            dstBottom = 558f
+        )
+        assertEquals(554f, tallFit.height, 0.05f)
+        assertEquals(110.8f, tallFit.width, 0.05f)
+        assertEquals(0.2f, tallFit.width / tallFit.height, 0.005f)
+        assertTrue(tallFit.left >= 4f && tallFit.top >= 4f && tallFit.right <= 175f && tallFit.bottom <= 558f)
+    }
+
+    @Test
     fun normalizedRect_clamp_enforcesBoundsAndMinSize() {
         val rect = NormalizedRect(x = 0.95f, y = -0.2f, width = 0.02f, height = 1.5f)
         rect.clamp(minSize = 0.08f)

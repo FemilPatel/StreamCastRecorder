@@ -125,9 +125,9 @@ data class BannerConfig(
             val rawUri = obj.opt("imageUri")
             val uri = if (rawUri == null || rawUri == JSONObject.NULL) null else rawUri.toString()
             return BannerConfig(
-                title = obj.optString("title", "STREAM BANNER"),
-                subtitle = obj.optString("subtitle", ""),
-                backgroundColor = obj.optInt("backgroundColor", Color.parseColor("#1A1D26")),
+                title = "",
+                subtitle = "",
+                backgroundColor = obj.optInt("backgroundColor", Color.parseColor("#181B24")),
                 textColor = obj.optInt("textColor", Color.WHITE),
                 accentColor = obj.optInt("accentColor", Color.parseColor("#EF4444")),
                 imageUri = uri,
@@ -248,8 +248,8 @@ data class StreamLayoutConfig(
         fun defaultBanners(): MutableMap<FrameType, BannerConfig> {
             return mutableMapOf(
                 FrameType.BANNER_1 to BannerConfig(
-                    title = "CHANNEL",
-                    subtitle = "Follow & Like",
+                    title = "",
+                    subtitle = "",
                     backgroundColor = Color.parseColor("#181B24"),
                     textColor = Color.WHITE,
                     accentColor = Color.parseColor("#EF4444"),
@@ -257,8 +257,8 @@ data class StreamLayoutConfig(
                     showBorder = true
                 ),
                 FrameType.BANNER_2 to BannerConfig(
-                    title = "LIVE GAMEPLAY / TUTORIAL",
-                    subtitle = "Tap Edit Banner to customize text, color, or image",
+                    title = "",
+                    subtitle = "",
                     backgroundColor = Color.parseColor("#181B24"),
                     textColor = Color.WHITE,
                     accentColor = Color.parseColor("#EF4444"),
