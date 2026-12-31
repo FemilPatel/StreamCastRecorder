@@ -178,10 +178,10 @@ class ScreenCastRecordService : Service() {
                     return START_NOT_STICKY
                 }
                 layoutConfig = StreamLayoutConfig.fromJsonString(configJson)
-                startForegroundWithTypes()
                 if (layoutConfig.frames[FrameType.CAMERA]?.visible == true) {
                     attachKeepAliveOverlayIfAllowed()
                 }
+                startForegroundWithTypes()
                 startRecording(resultCode, data)
             }
 
@@ -1029,9 +1029,10 @@ class ScreenCastRecordService : Service() {
         runCatching {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val view = View(this).apply {
-                // Tiny alpha keeps SurfaceFlinger treating this 1x1 pixel as active while remaining invisible
-                setBackgroundColor(0x08000000)
-                alpha = 0.05f
+                // Non-zero 8-bit alpha (0x14 = ~8%) ensures SurfaceFlinger keeps an active layer
+                // while remaining visually imperceptible on a 2x2 corner dot.
+                setBackgroundColor(0x14000000)
+                alpha = 1.0f
             }
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -1040,18 +1041,21 @@ class ScreenCastRecordService : Service() {
                 WindowManager.LayoutParams.TYPE_PHONE
             }
             val params = WindowManager.LayoutParams(
-                1,
-                1,
+                2,
+                2,
                 type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
                 y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
             wm.addView(view, params)
             keepAliveOverlayView = view

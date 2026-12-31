@@ -135,7 +135,11 @@ class GlCompositor(
 
         screenSurfaceTexture = SurfaceTexture(screenTexId).apply {
             setDefaultBufferSize(outputW, outputH)
-            setOnFrameAvailableListener({ screenPendingCount.incrementAndGet() }, listenerHandler)
+            setOnFrameAvailableListener({ st ->
+                if (st === screenSurfaceTexture) {
+                    screenPendingCount.incrementAndGet()
+                }
+            }, listenerHandler)
         }
         cameraSurfaceTexture = createCameraSurfaceTexture(cameraTexId, 1280, 720)
 
@@ -162,7 +166,11 @@ class GlCompositor(
     private fun createCameraSurfaceTexture(texId: Int, w: Int, h: Int): SurfaceTexture {
         return SurfaceTexture(texId).apply {
             setDefaultBufferSize(w, h)
-            setOnFrameAvailableListener({ cameraPendingCount.incrementAndGet() }, glHandler)
+            setOnFrameAvailableListener({ st ->
+                if (st === cameraSurfaceTexture) {
+                    cameraPendingCount.incrementAndGet()
+                }
+            }, glHandler)
         }
     }
 
@@ -210,10 +218,16 @@ class GlCompositor(
         }
         var cameraCount = cameraPendingCount.getAndSet(0)
         if (cameraCount > 0) {
-            runCatching {
-                while (cameraCount-- > 0) {
+            var updated = false
+            while (cameraCount-- > 0) {
+                runCatching {
                     cameraSurfaceTexture.updateTexImage()
+                    updated = true
+                }.onFailure {
+                    Log.w(TAG, "cameraSurfaceTexture updateTexImage failed", it)
                 }
+            }
+            if (updated) {
                 cameraSurfaceTexture.getTransformMatrix(cameraMatrix)
                 val ts = cameraSurfaceTexture.timestamp
                 val isFirstFrame = !hasCameraFrame
@@ -232,8 +246,6 @@ class GlCompositor(
                             "sensor=$cameraSensorOrientation, displayDeg=$displayRotationDeg, src=${cameraSourceWidth}x$cameraSourceHeight"
                     )
                 }
-            }.onFailure {
-                Log.w(TAG, "cameraSurfaceTexture updateTexImage failed", it)
             }
         }
     }

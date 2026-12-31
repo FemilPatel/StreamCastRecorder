@@ -74,6 +74,15 @@ class FrontCameraController(
     private var surfaceBoundToSession = false
 
     @Volatile
+    private var openEpoch = 0L
+
+    @Volatile
+    private var closingCamera: CameraDevice? = null
+
+    @Volatile
+    private var onClosedAction: (() -> Unit)? = null
+
+    @Volatile
     private var reconnectAttempts = 0
     private var consecutiveFailures = 0
     private var chosenSize = Size(640, 480)
@@ -196,6 +205,7 @@ class FrontCameraController(
 
         state = CamState.OPENING
         stateChangedTimeMs = SystemClock.elapsedRealtime()
+        val epoch = ++openEpoch
 
         runCatching {
             targetSurfaceTexture.setDefaultBufferSize(chosenSize.width, chosenSize.height)
@@ -203,38 +213,50 @@ class FrontCameraController(
                 id,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (state == CamState.STOPPED) {
+                        if (state == CamState.STOPPED || epoch != openEpoch) {
                             runCatching { camera.close() }
                             return
                         }
                         cameraDevice = camera
-                        createSession(camera)
+                        createSession(camera, epoch)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        Log.w(TAG, "Front camera disconnected")
+                        Log.w(TAG, "Front camera disconnected (epoch=$epoch)")
                         runCatching { camera.close() }
                         if (cameraDevice === camera) {
                             cameraDevice = null
                             captureSession = null
                         }
-                        if (state != CamState.STOPPED) {
+                        if (state != CamState.STOPPED && epoch == openEpoch) {
                             onStatusChanged("Reconnecting...")
                             scheduleReconnect(recreateSurface = true)
                         }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        Log.e(TAG, "Front camera error=$error")
+                        Log.e(TAG, "Front camera error=$error (epoch=$epoch)")
                         runCatching { camera.close() }
                         if (cameraDevice === camera) {
                             cameraDevice = null
                             captureSession = null
                         }
-                        if (state != CamState.STOPPED) {
+                        if (state != CamState.STOPPED && epoch == openEpoch) {
                             val reason = if (error == ERROR_CAMERA_DISABLED) "Paused by OS" else "Reconnecting..."
                             onStatusChanged(reason)
                             scheduleReconnect(recreateSurface = true)
+                        }
+                    }
+
+                    override fun onClosed(camera: CameraDevice) {
+                        if (closingCamera === camera) {
+                            closingCamera = null
+                            val action = onClosedAction
+                            onClosedAction = null
+                            if (action != null && state != CamState.STOPPED) {
+                                camHandler.removeCallbacks(closeWaitTimeoutRunnable)
+                                action()
+                            }
                         }
                     }
                 },
@@ -242,14 +264,14 @@ class FrontCameraController(
             )
         }.onFailure { err ->
             Log.e(TAG, "openCameraInternal failed", err)
-            if (state != CamState.STOPPED) {
+            if (state != CamState.STOPPED && epoch == openEpoch) {
                 onStatusChanged("Waiting for camera...")
                 scheduleReconnect(recreateSurface = surfaceBoundToSession)
             }
         }
     }
 
-    private fun createSession(camera: CameraDevice) {
+    private fun createSession(camera: CameraDevice, epoch: Long) {
         val camHandler = handler ?: return
         val surface = targetSurface
         if (!surface.isValid) {
@@ -259,7 +281,7 @@ class FrontCameraController(
         surfaceBoundToSession = true
         val sessionCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
-                if (state == CamState.STOPPED) {
+                if (state == CamState.STOPPED || epoch != openEpoch) {
                     runCatching { session.close() }
                     return
                 }
@@ -409,34 +431,69 @@ class FrontCameraController(
     @Volatile
     private var pendingRecreateSurface = false
 
+    private val closeWaitTimeoutRunnable = Runnable {
+        val action = onClosedAction
+        onClosedAction = null
+        closingCamera = null
+        if (action != null && state != CamState.STOPPED) {
+            action()
+        }
+    }
+
     private val reconnectRunnable = Runnable {
         if (state != CamState.RECONNECT_WAIT) return@Runnable
         val needFreshSurface = pendingRecreateSurface || surfaceBoundToSession
         pendingRecreateSurface = false
+        val camHandler = handler ?: return@Runnable
 
+        // Invalidate previous camera callbacks immediately before closing
+        openEpoch++
         runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
         captureSession = null
-        runCatching { cameraDevice?.close() }
+
+        val prevCamera = cameraDevice
         cameraDevice = null
 
-        if (needFreshSurface) {
-            requestFreshSurface(chosenSize.width, chosenSize.height) { newSt, newSurf ->
-                handler?.post {
-                    if (state == CamState.STOPPED) return@post
-                    targetSurfaceTexture = newSt
-                    targetSurface = newSurf
-                    surfaceBoundToSession = false
+        val proceedReopen: () -> Unit = {
+            if (state != CamState.STOPPED) {
+                if (needFreshSurface) {
+                    requestFreshSurface(chosenSize.width, chosenSize.height) { newSt, newSurf ->
+                        handler?.post {
+                            if (state == CamState.STOPPED) return@post
+                            targetSurfaceTexture = newSt
+                            targetSurface = newSurf
+                            surfaceBoundToSession = false
+                            openCameraInternal()
+                        }
+                    }
+                } else {
                     openCameraInternal()
                 }
             }
+        }
+
+        if (prevCamera != null) {
+            closingCamera = prevCamera
+            onClosedAction = proceedReopen
+            camHandler.removeCallbacks(closeWaitTimeoutRunnable)
+            camHandler.postDelayed(closeWaitTimeoutRunnable, 450L)
+            runCatching { prevCamera.close() }.onFailure {
+                camHandler.removeCallbacks(closeWaitTimeoutRunnable)
+                onClosedAction = null
+                closingCamera = null
+                proceedReopen()
+            }
         } else {
-            openCameraInternal()
+            proceedReopen()
         }
     }
 
     fun stop() {
         state = CamState.STOPPED
+        openEpoch++
+        closingCamera = null
+        onClosedAction = null
         if (availabilityRegistered) {
             runCatching { cameraManager.unregisterAvailabilityCallback(availabilityCallback) }
             availabilityRegistered = false
