@@ -11,7 +11,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class StreamCastUnitTests {
 
@@ -180,5 +183,122 @@ class StreamCastUnitTests {
         assertEquals(1.0f, rect.height, 0.0001f)
         assertEquals(0.92f, rect.x, 0.0001f)
         assertEquals(0.0f, rect.y, 0.0001f)
+    }
+
+    @Test
+    fun pcmRingBuffer_rePrimesCleanlyAfterUnderrun() {
+        val ring = PcmRingBuffer(capacityBytes = 16384)
+        val chunk = ByteArray(2048) { 0x12 }
+
+        // Prime and drain completely
+        ring.write(chunk, chunk.size)
+        ring.write(chunk, chunk.size)
+        val out = ByteArray(2048)
+        assertEquals(2048, ring.read(out, out.size))
+        assertEquals(2048, ring.read(out, out.size))
+
+        // After underrun, 1 chunk (2048 < 4096) must wait to re-prime before reading
+        ring.write(chunk, chunk.size)
+        assertEquals(0, ring.read(out, out.size))
+        ring.write(chunk, chunk.size)
+        assertEquals(2048, ring.read(out, out.size))
+    }
+
+    @Test
+    fun audioMixer_lookaheadLimiter_preventsHardClippingOnLoudGameAudio() {
+        val mixer = AudioMixerProcessor(48000)
+        val bytes = 2048
+        val loudSine = ByteArray(bytes)
+        for (i in 0 until bytes / 2) {
+            val s = (31500.0 * sin(2.0 * PI * 440.0 * i / 48000.0)).toInt()
+            loudSine[i * 2] = (s and 0xFF).toByte()
+            loudSine[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+
+        var maxObserved = 0
+        repeat(15) {
+            val buf = loudSine.copyOf()
+            mixer.processAndMix(
+                gamePcm = buf,
+                micPcm = null,
+                byteCount = bytes,
+                micBytesAvailable = 0,
+                hasGameAudio = true,
+                hasMicAudio = false
+            )
+            for (i in 0 until bytes / 2) {
+                val sample = abs(((buf[i * 2 + 1].toInt() shl 8) or (buf[i * 2].toInt() and 0xFF)).toShort().toInt())
+                if (sample > maxObserved) maxObserved = sample
+            }
+        }
+        assertTrue("Peak ($maxObserved) must stay safely below 0 dBFS clip", maxObserved <= 30500)
+    }
+
+    @Test
+    fun audioMixer_highPassFilter_suppressesLowRumbleBelow95Hz() {
+        val mixer = AudioMixerProcessor(48000)
+        val bytes = 2048
+        val rumble = ByteArray(bytes)
+        var phase = 0.0
+        val step = 2.0 * PI * 30.0 / 48000.0
+
+        var lastRms = 0.0
+        repeat(20) {
+            for (i in 0 until bytes / 2) {
+                val s = (8000.0 * sin(phase)).toInt()
+                phase += step
+                rumble[i * 2] = (s and 0xFF).toByte()
+                rumble[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+            }
+            mixer.processAndMix(
+                gamePcm = rumble,
+                micPcm = null,
+                byteCount = bytes,
+                micBytesAvailable = bytes,
+                hasGameAudio = false,
+                hasMicAudio = true
+            )
+            var sumSq = 0.0
+            for (i in 0 until bytes / 2) {
+                val v = ((rumble[i * 2 + 1].toInt() shl 8) or (rumble[i * 2].toInt() and 0xFF)).toShort().toDouble()
+                sumSq += v * v
+            }
+            lastRms = sqrt(sumSq / (bytes / 2))
+        }
+        assertTrue("30 Hz rumble RMS ($lastRms) should be heavily attenuated", lastRms < 600.0)
+    }
+
+    @Test
+    fun audioMixer_voiceBand300Hz_remainsStrongAndAudible() {
+        val mixer = AudioMixerProcessor(48000)
+        val bytes = 2048
+        val speech = ByteArray(bytes)
+        var phase = 0.0
+        val step = 2.0 * PI * 300.0 / 48000.0
+
+        var lastRms = 0.0
+        repeat(15) {
+            for (i in 0 until bytes / 2) {
+                val s = (2500.0 * sin(phase)).toInt()
+                phase += step
+                speech[i * 2] = (s and 0xFF).toByte()
+                speech[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+            }
+            mixer.processAndMix(
+                gamePcm = speech,
+                micPcm = null,
+                byteCount = bytes,
+                micBytesAvailable = bytes,
+                hasGameAudio = false,
+                hasMicAudio = true
+            )
+            var sumSq = 0.0
+            for (i in 0 until bytes / 2) {
+                val v = ((speech[i * 2 + 1].toInt() shl 8) or (speech[i * 2].toInt() and 0xFF)).toShort().toDouble()
+                sumSq += v * v
+            }
+            lastRms = sqrt(sumSq / (bytes / 2))
+        }
+        assertTrue("Voice band 300 Hz RMS ($lastRms) should be lifted cleanly into broadcast range", lastRms in 2000.0..12000.0)
     }
 }

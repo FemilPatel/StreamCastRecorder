@@ -173,6 +173,7 @@ class GlCompositor(
     fun recreateCameraSurface(width: Int, height: Int): Pair<SurfaceTexture, Surface> {
         eglCore.makeCurrent(eglSurface)
         hasCameraFrame = false
+        lastCameraTextureUpdateMs = 0L
         runCatching { cameraSurfaceTexture.setOnFrameAvailableListener(null) }
         runCatching { cameraSurface.release() }
         runCatching { cameraSurfaceTexture.release() }
@@ -214,12 +215,15 @@ class GlCompositor(
                     cameraSurfaceTexture.updateTexImage()
                 }
                 cameraSurfaceTexture.getTransformMatrix(cameraMatrix)
-                hasCameraFrame = true
                 val ts = cameraSurfaceTexture.timestamp
-                if (ts != 0L && ts != lastCameraTextureTs) {
-                    lastCameraTextureTs = ts
+                val isFirstFrame = !hasCameraFrame
+                hasCameraFrame = true
+                if (isFirstFrame || (ts != 0L && ts != lastCameraTextureTs)) {
+                    if (ts != 0L) {
+                        lastCameraTextureTs = ts
+                    }
+                    lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
                 }
-                lastCameraTextureUpdateMs = SystemClock.elapsedRealtime()
                 if (!loggedCameraMatrixOnce) {
                     loggedCameraMatrixOnce = true
                     Log.i(

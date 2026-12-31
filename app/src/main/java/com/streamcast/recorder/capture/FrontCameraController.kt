@@ -10,6 +10,9 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -17,6 +20,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import java.util.concurrent.Executor
 import kotlin.math.abs
 
 class FrontCameraController(
@@ -50,7 +54,10 @@ class FrontCameraController(
     @Volatile
     private var state: CamState = CamState.IDLE
 
+    @Volatile
     private var cameraDevice: CameraDevice? = null
+
+    @Volatile
     private var captureSession: CameraCaptureSession? = null
     private var sensorOrientation = 270
 
@@ -60,9 +67,16 @@ class FrontCameraController(
     @Volatile
     private var stateChangedTimeMs = 0L
 
+    @Volatile
+    private var lastHealthRecoveryPostMs = 0L
+
+    @Volatile
+    private var surfaceBoundToSession = false
+
+    @Volatile
     private var reconnectAttempts = 0
     private var consecutiveFailures = 0
-    private var chosenSize = Size(1280, 720)
+    private var chosenSize = Size(640, 480)
     private var bestFpsRange: Range<Int>? = null
     private var supportsContinuousAf = false
     private var frontCameraId: String? = null
@@ -71,10 +85,13 @@ class FrontCameraController(
 
     private val availabilityCallback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
-            // ONLY trigger immediate reconnect when waiting to reconnect (never interrupt OPENING or ACTIVE!)
+            // Only wake up from RECONNECT_WAIT, preserving pendingRecreateSurface and avoiding rapid tight loops
             if (state == CamState.RECONNECT_WAIT && cameraId == frontCameraId) {
-                Log.i(TAG, "Front camera became available while waiting; reopening")
-                scheduleReconnect(immediate = true, recreateSurface = false)
+                val sinceStateMs = SystemClock.elapsedRealtime() - stateChangedTimeMs
+                if (sinceStateMs >= 450L) {
+                    Log.i(TAG, "Front camera became available while waiting; reopening")
+                    scheduleReconnect(immediate = true, recreateSurface = false)
+                }
             }
         }
     }
@@ -203,7 +220,7 @@ class FrontCameraController(
                         }
                         if (state != CamState.STOPPED) {
                             onStatusChanged("Reconnecting...")
-                            scheduleReconnect(recreateSurface = false)
+                            scheduleReconnect(recreateSurface = true)
                         }
                     }
 
@@ -227,7 +244,7 @@ class FrontCameraController(
             Log.e(TAG, "openCameraInternal failed", err)
             if (state != CamState.STOPPED) {
                 onStatusChanged("Waiting for camera...")
-                scheduleReconnect(recreateSurface = false)
+                scheduleReconnect(recreateSurface = surfaceBoundToSession)
             }
         }
     }
@@ -239,64 +256,77 @@ class FrontCameraController(
             scheduleReconnect(recreateSurface = true)
             return
         }
+        surfaceBoundToSession = true
+        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (state == CamState.STOPPED) {
+                    runCatching { session.close() }
+                    return
+                }
+                runCatching {
+                    captureSession = session
+                    state = CamState.ACTIVE
+                    stateChangedTimeMs = SystemClock.elapsedRealtime()
+                    lastCaptureTimeMs = stateChangedTimeMs
+
+                    val request =
+                        camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(surface)
+                            set(
+                                CaptureRequest.CONTROL_MODE,
+                                CaptureRequest.CONTROL_MODE_AUTO
+                            )
+                            if (supportsContinuousAf) {
+                                set(
+                                    CaptureRequest.CONTROL_AF_MODE,
+                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                )
+                            }
+                            bestFpsRange?.let {
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                            }
+                        }
+                    session.setRepeatingRequest(request.build(), captureCallback, camHandler)
+                    onConfigured(chosenSize.width, chosenSize.height, sensorOrientation)
+                    onStatusChanged("Active")
+                }.onFailure { err ->
+                    Log.e(TAG, "Error starting repeating camera request", err)
+                    scheduleReconnect(recreateSurface = true)
+                }
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                Log.e(TAG, "Front camera capture session configuration failed")
+                if (state != CamState.STOPPED) {
+                    onStatusChanged("Reconnecting...")
+                    scheduleReconnect(recreateSurface = true)
+                }
+            }
+
+            override fun onClosed(session: CameraCaptureSession) {
+                if (captureSession === session) {
+                    captureSession = null
+                }
+            }
+        }
+
         runCatching {
-            @Suppress("DEPRECATION")
-            camera.createCaptureSession(
-                listOf(surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (state == CamState.STOPPED) {
-                            runCatching { session.close() }
-                            return
-                        }
-                        runCatching {
-                            captureSession = session
-                            state = CamState.ACTIVE
-                            stateChangedTimeMs = SystemClock.elapsedRealtime()
-                            lastCaptureTimeMs = stateChangedTimeMs
-
-                            val request =
-                                camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                    addTarget(surface)
-                                    set(
-                                        CaptureRequest.CONTROL_MODE,
-                                        CaptureRequest.CONTROL_MODE_AUTO
-                                    )
-                                    if (supportsContinuousAf) {
-                                        set(
-                                            CaptureRequest.CONTROL_AF_MODE,
-                                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                                        )
-                                    }
-                                    bestFpsRange?.let {
-                                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
-                                    }
-                                }
-                            session.setRepeatingRequest(request.build(), captureCallback, camHandler)
-                            onConfigured(chosenSize.width, chosenSize.height, sensorOrientation)
-                            onStatusChanged("Active")
-                        }.onFailure { err ->
-                            Log.e(TAG, "Error starting repeating camera request", err)
-                            scheduleReconnect(recreateSurface = true)
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.e(TAG, "Front camera capture session configuration failed")
-                        if (state != CamState.STOPPED) {
-                            onStatusChanged("Reconnecting...")
-                            scheduleReconnect(recreateSurface = true)
-                        }
-                    }
-
-                    override fun onClosed(session: CameraCaptureSession) {
-                        if (captureSession === session) {
-                            captureSession = null
-                        }
-                    }
-                },
-                camHandler
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val config = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    listOf(OutputConfiguration(surface)),
+                    Executor { cmd -> camHandler.post(cmd) },
+                    sessionCallback
+                )
+                camera.createCaptureSession(config)
+            } else {
+                @Suppress("DEPRECATION")
+                camera.createCaptureSession(
+                    listOf(surface),
+                    sessionCallback,
+                    camHandler
+                )
+            }
         }.onFailure { err ->
             Log.e(TAG, "Failed to create camera capture session", err)
             scheduleReconnect(recreateSurface = true)
@@ -304,64 +334,76 @@ class FrontCameraController(
     }
 
     /**
-     * Checks Camera2 health without interrupting an in-progress open/reconnect.
-     * Detects both capture callback stalls and frozen SurfaceTexture timestamps.
+     * Checks Camera2 health from the GL render loop and dispatches recovery onto FrontCameraThread.
+     * Detects stalled capture callbacks, stalled SurfaceTexture timestamps, and hung openings/reconnects.
      */
     fun checkHealthAndRecoverIfStalled(lastTextureFrameMs: Long, hasAnyTextureFrame: Boolean) {
         if (state == CamState.STOPPED || frontCameraId == null) return
         val now = SystemClock.elapsedRealtime()
+        if (now - lastHealthRecoveryPostMs < 1500L) return
 
-        // Allow up to 5 seconds for an in-progress camera open before treating it as stuck
-        if (state == CamState.OPENING) {
-            if (stateChangedTimeMs > 0L && now - stateChangedTimeMs > 5000L) {
-                Log.w(TAG, "Front camera open timed out; retrying")
-                scheduleReconnect(recreateSurface = true)
+        val needsRecovery = when (state) {
+            CamState.OPENING -> stateChangedTimeMs > 0L && now - stateChangedTimeMs > 5000L
+            CamState.RECONNECT_WAIT -> stateChangedTimeMs > 0L && now - stateChangedTimeMs > 7000L
+            CamState.ACTIVE -> {
+                val missingObjects = (cameraDevice == null || captureSession == null)
+                val captureStalled = lastCaptureTimeMs > 0L && now - lastCaptureTimeMs > 3000L
+                val textureStalled = now - stateChangedTimeMs > 3500L && (
+                    (hasAnyTextureFrame && lastTextureFrameMs > 0L && now - lastTextureFrameMs > 3000L) ||
+                        (!hasAnyTextureFrame && now - stateChangedTimeMs > 4000L)
+                    )
+                missingObjects || captureStalled || textureStalled
             }
-            return
+            CamState.IDLE, CamState.STOPPED -> false
         }
 
-        if (state != CamState.ACTIVE) return
-
-        if (cameraDevice == null || captureSession == null) {
-            scheduleReconnect(recreateSurface = false)
-            return
-        }
-
-        val captureStalled = lastCaptureTimeMs > 0L && now - lastCaptureTimeMs > 3000L
-        val textureStalled = hasAnyTextureFrame &&
-            lastTextureFrameMs > 0L &&
-            now - stateChangedTimeMs > 3500L &&
-            now - lastTextureFrameMs > 3000L
-
-        if (captureStalled || textureStalled) {
+        if (needsRecovery) {
+            lastHealthRecoveryPostMs = now
             Log.w(
                 TAG,
-                "Front camera stalled (captureDelta=${now - lastCaptureTimeMs}ms, texDelta=${now - lastTextureFrameMs}ms); reopening"
+                "Front camera stall detected (state=$state, captureDelta=${now - lastCaptureTimeMs}ms, texDelta=${now - lastTextureFrameMs}ms); recovering"
             )
-            onStatusChanged("Recovering...")
-            scheduleReconnect(recreateSurface = true)
+            handler?.post {
+                if (state == CamState.STOPPED) return@post
+                onStatusChanged("Recovering...")
+                scheduleReconnect(immediate = true, recreateSurface = true)
+            }
         }
     }
 
     private fun scheduleReconnect(immediate: Boolean = false, recreateSurface: Boolean = false) {
-        if (state == CamState.STOPPED) return
-        val alreadyWaiting = (state == CamState.RECONNECT_WAIT && !immediate)
-        if (alreadyWaiting) return
-
-        state = CamState.RECONNECT_WAIT
-        stateChangedTimeMs = SystemClock.elapsedRealtime()
-        reconnectAttempts++
-
-        if (!notifiedSessionActive && reconnectAttempts >= 2) {
-            notifiedSessionActive = true
-            onSessionActive()
-        }
-
         val camHandler = handler ?: return
-        camHandler.removeCallbacks(reconnectRunnable)
-        pendingRecreateSurface = recreateSurface
-        val delayMs = if (immediate) 250L else (800L * reconnectAttempts.coerceAtMost(5)).coerceAtMost(4000L)
-        camHandler.postDelayed(reconnectRunnable, delayMs)
+        val postReconnect: () -> Unit = {
+            if (state != CamState.STOPPED) {
+                if (recreateSurface) {
+                    pendingRecreateSurface = true
+                }
+                val alreadyWaiting = (state == CamState.RECONNECT_WAIT && !immediate)
+                if (!alreadyWaiting) {
+                    state = CamState.RECONNECT_WAIT
+                    stateChangedTimeMs = SystemClock.elapsedRealtime()
+                    reconnectAttempts++
+
+                    if (!notifiedSessionActive && reconnectAttempts >= 2) {
+                        notifiedSessionActive = true
+                        onSessionActive()
+                    }
+
+                    camHandler.removeCallbacks(reconnectRunnable)
+                    val delayMs = if (immediate) {
+                        250L
+                    } else {
+                        (800L * reconnectAttempts.coerceAtMost(5)).coerceAtMost(4000L)
+                    }
+                    camHandler.postDelayed(reconnectRunnable, delayMs)
+                }
+            }
+        }
+        if (android.os.Looper.myLooper() == camHandler.looper) {
+            postReconnect()
+        } else {
+            camHandler.post(postReconnect)
+        }
     }
 
     @Volatile
@@ -369,6 +411,8 @@ class FrontCameraController(
 
     private val reconnectRunnable = Runnable {
         if (state != CamState.RECONNECT_WAIT) return@Runnable
+        val needFreshSurface = pendingRecreateSurface || surfaceBoundToSession
+        pendingRecreateSurface = false
 
         runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
@@ -376,12 +420,13 @@ class FrontCameraController(
         runCatching { cameraDevice?.close() }
         cameraDevice = null
 
-        if (pendingRecreateSurface) {
+        if (needFreshSurface) {
             requestFreshSurface(chosenSize.width, chosenSize.height) { newSt, newSurf ->
                 handler?.post {
                     if (state == CamState.STOPPED) return@post
                     targetSurfaceTexture = newSt
                     targetSurface = newSurf
+                    surfaceBoundToSession = false
                     openCameraInternal()
                 }
             }
@@ -417,17 +462,23 @@ class FrontCameraController(
     }
 
     private fun chooseOptimalSize(sizes: Array<Size>): Size {
-        if (sizes.isEmpty()) return Size(1280, 720)
-        val candidates = sizes.filter { it.width <= 1280 && it.height <= 960 }
+        if (sizes.isEmpty()) return Size(640, 480)
+        val candidates = sizes.filter { it.width in 480..1280 && it.height in 360..720 }
         val pool = if (candidates.isNotEmpty()) candidates.toTypedArray() else sizes
-        return pool.minByOrNull { abs(it.width * it.height - 1280 * 720) } ?: Size(1280, 720)
+        // Prefer ~640x480..960x720 for crisp corner PIP without overloading ISP/game bandwidth
+        return pool.minByOrNull { abs(it.width * it.height - 800 * 600) } ?: Size(640, 480)
     }
 
     private fun chooseFpsRange(ranges: Array<Range<Int>>?, target: Int): Range<Int>? {
         if (ranges == null || ranges.isEmpty()) return null
-        return ranges.filter { it.upper >= target }
-            .minByOrNull { abs(it.upper - target) + if (it.lower < it.upper) 0 else 5 }
-            ?: ranges.maxByOrNull { it.upper }
+        val cappedTarget = target.coerceAtMost(30)
+        val valid = ranges.filter { it.upper >= cappedTarget }
+        val pool = if (valid.isNotEmpty()) valid else ranges.toList()
+        return pool.minByOrNull { range ->
+            val upperPenalty = abs(range.upper - cappedTarget) * 10
+            val lowFloorPenalty = if (range.lower < 15) (15 - range.lower) * 4 else 0
+            upperPenalty + lowFloorPenalty
+        } ?: ranges.maxByOrNull { it.upper }
     }
 
     companion object {

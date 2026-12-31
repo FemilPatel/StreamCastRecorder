@@ -113,7 +113,7 @@ class ScreenCastRecordService : Service() {
         val info: MediaCodec.BufferInfo
     )
 
-    private val micRingBuffer = PcmRingBuffer(32768)
+    private val micRingBuffer = PcmRingBuffer(49152)
     private var audioMixerProcessor: AudioMixerProcessor? = null
     private var actualAudioSampleRate = 48000
 
@@ -179,6 +179,9 @@ class ScreenCastRecordService : Service() {
                 }
                 layoutConfig = StreamLayoutConfig.fromJsonString(configJson)
                 startForegroundWithTypes()
+                if (layoutConfig.frames[FrameType.CAMERA]?.visible == true) {
+                    attachKeepAliveOverlayIfAllowed()
+                }
                 startRecording(resultCode, data)
             }
 
@@ -562,7 +565,9 @@ class ScreenCastRecordService : Service() {
             }
         }
 
-        // 2. Microphone audio (optional) with hardware NS + AEC when available
+        // 2. Microphone audio (optional) with hardware NoiseSuppressor when available
+        // Avoid attaching AcousticEchoCanceler to AudioSource.MIC (without a call playback
+        // reference loop it causes voice pumping/gating artifacts).
         if (layoutConfig.recordMic) {
             runCatching {
                 val mic = AudioRecord(
@@ -612,12 +617,6 @@ class ScreenCastRecordService : Service() {
                 micNoiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
             }
         }.onFailure { Log.w(TAG, "NoiseSuppressor init failed", it) }
-
-        runCatching {
-            if (AcousticEchoCanceler.isAvailable()) {
-                micEchoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-            }
-        }.onFailure { Log.w(TAG, "AcousticEchoCanceler init failed", it) }
     }
 
     private fun releaseMicEffects() {
@@ -1030,9 +1029,9 @@ class ScreenCastRecordService : Service() {
         runCatching {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val view = View(this).apply {
-                // Non-zero tiny alpha keeps SurfaceFlinger / WindowManager treating this 1x1 pixel as active
-                setBackgroundColor(0x05000000)
-                alpha = 0.02f
+                // Tiny alpha keeps SurfaceFlinger treating this 1x1 pixel as active while remaining invisible
+                setBackgroundColor(0x08000000)
+                alpha = 0.05f
             }
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
