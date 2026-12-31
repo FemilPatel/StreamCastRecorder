@@ -12,7 +12,6 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.os.bundleOf
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.streamcast.recorder.databinding.BottomSheetBannerEditorBinding
 import com.streamcast.recorder.model.BannerConfig
@@ -114,13 +113,11 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
             workingBanner.title = ""
             workingBanner.subtitle = ""
             workingBanner.showBorder = binding.switchBorder.isChecked
-            parentFragmentManager.setFragmentResult(
-                REQUEST_KEY,
-                bundleOf(
-                    RESULT_FRAME_TYPE to frameType.name,
-                    RESULT_BANNER_JSON to workingBanner.toJson().toString()
-                )
-            )
+            val result = Bundle().apply {
+                putString(RESULT_FRAME_TYPE, frameType.name)
+                putString(RESULT_BANNER_JSON, workingBanner.toJson().toString())
+            }
+            parentFragmentManager.setFragmentResult(REQUEST_KEY, result)
             dismiss()
         }
     }
@@ -312,12 +309,12 @@ class BannerEditorBottomSheet : BottomSheetDialogFragment() {
             recHeightPx: Int
         ): BannerEditorBottomSheet {
             return BannerEditorBottomSheet().apply {
-                arguments = bundleOf(
-                    ARG_FRAME_TYPE to frameType.name,
-                    ARG_BANNER_JSON to banner.toJson().toString(),
-                    ARG_REC_WIDTH to recWidthPx,
-                    ARG_REC_HEIGHT to recHeightPx
-                )
+                arguments = Bundle().apply {
+                    putString(ARG_FRAME_TYPE, frameType.name)
+                    putString(ARG_BANNER_JSON, banner.toJson().toString())
+                    putInt(ARG_REC_WIDTH, recWidthPx)
+                    putInt(ARG_REC_HEIGHT, recHeightPx)
+                }
             }
         }
     }
