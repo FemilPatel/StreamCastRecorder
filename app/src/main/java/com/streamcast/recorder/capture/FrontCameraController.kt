@@ -15,12 +15,15 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class FrontCameraController(
@@ -81,6 +84,9 @@ class FrontCameraController(
 
     @Volatile
     private var onClosedAction: (() -> Unit)? = null
+
+    @Volatile
+    private var stopCloseLatch: CountDownLatch? = null
 
     @Volatile
     private var reconnectAttempts = 0
@@ -251,6 +257,7 @@ class FrontCameraController(
                     override fun onClosed(camera: CameraDevice) {
                         if (closingCamera === camera) {
                             closingCamera = null
+                            stopCloseLatch?.countDown()
                             val action = onClosedAction
                             onClosedAction = null
                             if (action != null && state != CamState.STOPPED) {
@@ -492,19 +499,52 @@ class FrontCameraController(
     fun stop() {
         state = CamState.STOPPED
         openEpoch++
-        closingCamera = null
         onClosedAction = null
         if (availabilityRegistered) {
             runCatching { cameraManager.unregisterAvailabilityCallback(availabilityCallback) }
             availabilityRegistered = false
         }
-        runCatching { handler?.removeCallbacksAndMessages(null) }
-        runCatching { captureSession?.stopRepeating() }
-        runCatching { captureSession?.close() }
+
+        val camHandler = handler
+        val camThread = thread
+        val prevSession = captureSession
+        val prevCamera = cameraDevice
         captureSession = null
-        runCatching { cameraDevice?.close() }
         cameraDevice = null
-        runCatching { thread?.quitSafely() }
+
+        runCatching { camHandler?.removeCallbacksAndMessages(null) }
+
+        if (prevCamera != null) {
+            val latch = CountDownLatch(1)
+            closingCamera = prevCamera
+            stopCloseLatch = latch
+
+            val closeTask = Runnable {
+                runCatching { prevSession?.stopRepeating() }
+                runCatching { prevSession?.close() }
+                runCatching { prevCamera.close() }.onFailure { latch.countDown() }
+            }
+
+            if (camHandler != null && Looper.myLooper() != camHandler.looper) {
+                if (camHandler.post(closeTask)) {
+                    runCatching { latch.await(500L, TimeUnit.MILLISECONDS) }
+                } else {
+                    closeTask.run()
+                }
+            } else {
+                closeTask.run()
+            }
+            stopCloseLatch = null
+            closingCamera = null
+        } else {
+            runCatching { prevSession?.stopRepeating() }
+            runCatching { prevSession?.close() }
+        }
+
+        runCatching { camThread?.quitSafely() }
+        if (camThread != null && Thread.currentThread() !== camThread) {
+            runCatching { camThread.join(250L) }
+        }
         thread = null
         handler = null
     }

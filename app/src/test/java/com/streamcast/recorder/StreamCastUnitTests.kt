@@ -1,16 +1,23 @@
 package com.streamcast.recorder
 
+import com.streamcast.recorder.StreamCastApp
 import com.streamcast.recorder.audio.AudioMixerProcessor
 import com.streamcast.recorder.audio.PcmRingBuffer
 import com.streamcast.recorder.gl.GlCompositor
+import com.streamcast.recorder.model.FrameType
 import com.streamcast.recorder.model.NormalizedRect
 import com.streamcast.recorder.model.StreamLayoutConfig
 import com.streamcast.recorder.model.VideoOrientation
+import com.streamcast.recorder.record.RecorderStateHolder
+import com.streamcast.recorder.record.RecorderStatus
+import com.streamcast.recorder.record.RecordingState
 import com.streamcast.recorder.util.BannerBitmapRenderer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -300,5 +307,34 @@ class StreamCastUnitTests {
             lastRms = sqrt(sumSq / (bytes / 2))
         }
         assertTrue("Voice band 300 Hz RMS ($lastRms) should be lifted cleanly into broadcast range", lastRms in 2000.0..12000.0)
+    }
+
+    @Test
+    fun cleanStaleShaderCacheFiles_deletesOnlyShaderBinariesAndKeepsOtherFiles() {
+        val tempDir = Files.createTempDirectory("streamcast_code_cache").toFile()
+        try {
+            val shader1 = File(tempDir, "com.android.opengl.shaders_cache").apply { writeText("bin1") }
+            val shader2 = File(tempDir, "vk_shader_cache.bin").apply { writeText("bin2") }
+            val unrelated = File(tempDir, "user_banner.png").apply { writeText("keep") }
+
+            val removed = StreamCastApp.cleanStaleShaderCacheFiles(tempDir)
+            assertEquals(2, removed)
+            assertFalse(shader1.exists())
+            assertFalse(shader2.exists())
+            assertTrue(unrelated.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recorderStateHolder_resetOnColdStartRestoresIdleState() {
+        RecorderStateHolder.update {
+            it.copy(state = RecordingState.RECORDING, elapsedSeconds = 42L, errorMessage = "stale")
+        }
+        RecorderStateHolder.update { RecorderStatus() }
+        assertEquals(RecordingState.IDLE, RecorderStateHolder.status.value.state)
+        assertEquals(0L, RecorderStateHolder.status.value.elapsedSeconds)
+        assertEquals(null, RecorderStateHolder.status.value.errorMessage)
     }
 }

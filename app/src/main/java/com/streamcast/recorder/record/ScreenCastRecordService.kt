@@ -36,6 +36,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
@@ -63,6 +64,8 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ScreenCastRecordService : Service() {
@@ -96,7 +99,11 @@ class ScreenCastRecordService : Service() {
     private val isRecording = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
+    private val isFinalized = AtomicBoolean(true)
     private val recordingStateSignaled = AtomicBoolean(false)
+
+    @Volatile
+    private var finalizeDoneLatch: CountDownLatch? = null
 
     private val muxerLock = Any()
     private var videoTrackIndex = -1
@@ -215,6 +222,32 @@ class ScreenCastRecordService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        Log.i(TAG, "App task removed; releasing active camera and recorder resources")
+        if (isRecording.get() || isStopping.get()) {
+            val latch = finalizeDoneLatch
+            stopRecordingAsync()
+            if (latch != null) {
+                runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+            }
+        }
+        forceReleaseRemainingResources()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        mainHandler?.removeCallbacksAndMessages(null)
+        if (isRecording.get() || !isFinalized.get()) {
+            isRecording.set(false)
+            forceReleaseRemainingResources()
+        } else {
+            detachKeepAliveOverlay()
+        }
+        super.onDestroy()
+    }
+
     private fun startForegroundWithTypes() {
         val notif = buildRecordingNotification("Preparing recording...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -263,6 +296,8 @@ class ScreenCastRecordService : Service() {
 
     private fun startRecording(resultCode: Int, data: Intent) {
         RecorderStateHolder.clearError()
+        isFinalized.set(false)
+        finalizeDoneLatch = CountDownLatch(1)
         val projectionMgr =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = projectionMgr.getMediaProjection(resultCode, data)
@@ -867,6 +902,10 @@ class ScreenCastRecordService : Service() {
     }
 
     private fun finalizeRecording() {
+        if (!isFinalized.compareAndSet(false, true)) {
+            finalizeDoneLatch?.countDown()
+            return
+        }
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
         runCatching { frontCameraController?.stop() }
         frontCameraController = null
@@ -919,6 +958,8 @@ class ScreenCastRecordService : Service() {
         runCatching { glThread?.quitSafely() }
         glThread = null
         glHandler = null
+        isStopping.set(false)
+        finalizeDoneLatch?.countDown()
 
         RecorderStateHolder.update {
             it.copy(
@@ -1006,6 +1047,8 @@ class ScreenCastRecordService : Service() {
         runCatching { glThread?.quitSafely() }
         glThread = null
         glHandler = null
+        isFinalized.set(true)
+        finalizeDoneLatch?.countDown()
 
         RecorderStateHolder.update {
             it.copy(state = RecordingState.IDLE, errorMessage = message)
@@ -1014,6 +1057,78 @@ class ScreenCastRecordService : Service() {
             detachKeepAliveOverlay()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+        }
+    }
+
+    private fun forceReleaseRemainingResources() {
+        isRecording.set(false)
+        runCatching { displayManager.unregisterDisplayListener(displayListener) }
+        runCatching { frontCameraController?.stop() }
+        frontCameraController = null
+
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { mediaProjection?.unregisterCallback(projectionCallback) }
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+
+        runCatching { micReaderThread?.join(400) }
+        micReaderThread = null
+        runCatching { audioThread?.join(500) }
+        audioThread = null
+        runCatching { playbackAudioRecord?.stop() }
+        runCatching { playbackAudioRecord?.release() }
+        playbackAudioRecord = null
+        runCatching { micAudioRecord?.stop() }
+        runCatching { micAudioRecord?.release() }
+        micAudioRecord = null
+        releaseMicEffects()
+        micRingBuffer.clear()
+        audioMixerProcessor = null
+
+        val gHandler = glHandler
+        if (gHandler != null && Looper.myLooper() != gHandler.looper) {
+            val glLatch = CountDownLatch(1)
+            if (gHandler.post {
+                    runCatching { glCompositor?.release() }
+                    glCompositor = null
+                    glLatch.countDown()
+                }
+            ) {
+                runCatching { glLatch.await(600L, TimeUnit.MILLISECONDS) }
+            }
+        } else {
+            runCatching { glCompositor?.release() }
+            glCompositor = null
+        }
+
+        runCatching { videoEncoder?.stop() }
+        runCatching { videoEncoder?.release() }
+        videoEncoder = null
+        runCatching { audioEncoder?.stop() }
+        runCatching { audioEncoder?.release() }
+        audioEncoder = null
+
+        synchronized(muxerLock) {
+            if (muxerStarted) runCatching { mediaMuxer?.stop() }
+            runCatching { mediaMuxer?.release() }
+            mediaMuxer = null
+            muxerStarted = false
+            pendingSamples.clear()
+        }
+        runCatching { outputPfd?.close() }
+        outputPfd = null
+
+        runCatching { glThread?.quitSafely() }
+        glThread = null
+        glHandler = null
+        detachKeepAliveOverlay()
+        isFinalized.set(true)
+        isStopping.set(false)
+        finalizeDoneLatch?.countDown()
+
+        if (RecorderStateHolder.status.value.state != RecordingState.IDLE) {
+            RecorderStateHolder.update { it.copy(state = RecordingState.IDLE) }
         }
     }
 

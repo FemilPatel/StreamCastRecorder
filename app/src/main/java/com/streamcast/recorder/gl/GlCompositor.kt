@@ -182,12 +182,7 @@ class GlCompositor(
         eglCore.makeCurrent(eglSurface)
         hasCameraFrame = false
         lastCameraTextureUpdateMs = 0L
-        runCatching { cameraSurfaceTexture.setOnFrameAvailableListener(null) }
-        runCatching { cameraSurface.release() }
-        runCatching { cameraSurfaceTexture.release() }
-        if (cameraTexId != 0) {
-            GLES20.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
-        }
+        releaseSurfaceTextureSafely(cameraSurfaceTexture, cameraSurface, cameraTexId)
         cameraTexId = createExternalTexture()
         cameraPendingCount.set(0)
         lastCameraTextureTs = 0L
@@ -309,7 +304,9 @@ class GlCompositor(
         }
 
         eglCore.setPresentationTime(eglSurface, presentationTimeNs)
-        eglCore.swapBuffers(eglSurface)
+        if (!eglCore.swapBuffers(eglSurface)) {
+            Log.w(TAG, "eglSwapBuffers returned false during frame render")
+        }
     }
 
     /**
@@ -456,25 +453,44 @@ class GlCompositor(
         vertexBuffer.position(0)
     }
 
-    fun release() {
-        runCatching { screenSurfaceTexture.setOnFrameAvailableListener(null) }
-        runCatching { cameraSurfaceTexture.setOnFrameAvailableListener(null) }
-        runCatching { screenSurface.release() }
-        runCatching { cameraSurface.release() }
-        runCatching { screenSurfaceTexture.release() }
-        runCatching { cameraSurfaceTexture.release() }
-
-        val ids = mutableListOf(screenTexId, cameraTexId)
-        ids.addAll(bannerTexIds.values)
-        bannerTexIds.clear()
-        if (ids.isNotEmpty()) {
-            GLES20.glDeleteTextures(ids.size, ids.toIntArray(), 0)
+    private fun releaseSurfaceTextureSafely(
+        st: SurfaceTexture?,
+        surface: Surface?,
+        texId: Int
+    ) {
+        runCatching { st?.setOnFrameAvailableListener(null) }
+        runCatching { surface?.release() }
+        runCatching { st?.detachFromGLContext() }
+        runCatching { st?.release() }
+        if (texId != 0) {
+            runCatching { GLES20.glDeleteTextures(1, intArrayOf(texId), 0) }
         }
-        if (program2d != 0) GLES20.glDeleteProgram(program2d)
-        if (programOes != 0) GLES20.glDeleteProgram(programOes)
+    }
 
-        eglCore.releaseSurface(eglSurface)
-        eglCore.release()
+    fun release() {
+        runCatching { eglCore.makeCurrent(eglSurface) }
+        releaseSurfaceTextureSafely(screenSurfaceTexture, screenSurface, screenTexId)
+        releaseSurfaceTextureSafely(cameraSurfaceTexture, cameraSurface, cameraTexId)
+        screenTexId = 0
+        cameraTexId = 0
+
+        val bannerIds = bannerTexIds.values.toIntArray()
+        bannerTexIds.clear()
+        if (bannerIds.isNotEmpty()) {
+            runCatching { GLES20.glDeleteTextures(bannerIds.size, bannerIds, 0) }
+        }
+        if (program2d != 0) {
+            runCatching { GLES20.glDeleteProgram(program2d) }
+            program2d = 0
+        }
+        if (programOes != 0) {
+            runCatching { GLES20.glDeleteProgram(programOes) }
+            programOes = 0
+        }
+        runCatching { GLES20.glFinish() }
+
+        runCatching { eglCore.releaseSurface(eglSurface) }
+        runCatching { eglCore.release() }
     }
 
     private fun createExternalTexture(): Int {
