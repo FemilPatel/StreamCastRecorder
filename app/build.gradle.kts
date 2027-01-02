@@ -17,7 +17,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.streamcast.recorder"
+        applicationId = "com.streamcast.facecam.screenrecorder"
         minSdk = 26
         targetSdk = 37
         versionCode = 1

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">StreamCast Recorder</string>
+    <string name="app_name">StreamCast: Facecam Recorder</string>
     <string name="notif_channel_name">Screen Recording</string>
     <string name="notif_channel_desc">Active recording controls for StreamCast Recorder</string>
     <string name="notif_saved_channel_name">Saved Recordings</string>
