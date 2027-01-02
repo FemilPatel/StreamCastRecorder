@@ -120,7 +120,7 @@ class ScreenCastRecordService : Service() {
         val info: MediaCodec.BufferInfo
     )
 
-    private val micRingBuffer = PcmRingBuffer(49152)
+    private val micRingBuffer = PcmRingBuffer(98304)
     private var audioMixerProcessor: AudioMixerProcessor? = null
     private var actualAudioSampleRate = 48000
 
@@ -693,10 +693,68 @@ class ScreenCastRecordService : Service() {
         val primaryRec = playbackRec ?: micRec ?: return
         val usingPlaybackPrimary = (playbackRec != null)
 
+        val audioThreadSampleRate = actualAudioSampleRate
+        val chunkSamples = AUDIO_CHUNK_BYTES / 2
+        val chunkDurationUs = (chunkSamples * 1_000_000L) / audioThreadSampleRate
+
         audioThread = Thread({
             var totalSamplesEncoded = 0L
             val basePtsOffsetUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
                 .coerceAtLeast(0L)
+
+            fun queuePcmChunk(pcmData: ByteArray, byteLen: Int, ptsUs: Long): Boolean {
+                for (attempt in 0 until 4) {
+                    drainAudioEncoder(endOfStream = false)
+                    val inIdx = aEncoder.dequeueInputBuffer(15_000)
+                    if (inIdx >= 0) {
+                        val inBuf = aEncoder.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val toWrite = byteLen.coerceAtMost(inBuf.remaining())
+                            inBuf.put(pcmData, 0, toWrite)
+                            aEncoder.queueInputBuffer(inIdx, 0, toWrite, ptsUs, 0)
+                            totalSamplesEncoded += (toWrite / 2)
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+
+            fun syncWithWallClockIfBehind(maxChunks: Int) {
+                val wallUs = ((System.nanoTime() - startTimeNs - totalPausedNs) / 1000L)
+                    .coerceAtLeast(0L)
+                val encodedEndUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / audioThreadSampleRate
+                val padChunks = AudioMixerProcessor.computeSyncPadChunks(
+                    wallElapsedUs = wallUs,
+                    encodedEndUs = encodedEndUs + chunkDurationUs,
+                    chunkDurationUs = chunkDurationUs,
+                    maxChunksPerStep = maxChunks
+                )
+                if (padChunks <= 0) return
+
+                val silenceBuf = ByteArray(AUDIO_CHUNK_BYTES)
+                val padMicBuf = ByteArray(AUDIO_CHUNK_BYTES)
+                for (p in 0 until padChunks) {
+                    if (!isRecording.get() || isStopping.get() || isPaused.get()) break
+                    silenceBuf.fill(0)
+                    val micAvail = if (usingPlaybackPrimary && micRec != null) {
+                        micRingBuffer.read(padMicBuf, AUDIO_CHUNK_BYTES)
+                    } else {
+                        0
+                    }
+                    mixer.processAndMix(
+                        gamePcm = silenceBuf,
+                        micPcm = if (usingPlaybackPrimary) padMicBuf else null,
+                        byteCount = AUDIO_CHUNK_BYTES,
+                        micBytesAvailable = if (usingPlaybackPrimary) micAvail else AUDIO_CHUNK_BYTES,
+                        hasGameAudio = usingPlaybackPrimary,
+                        hasMicAudio = (micRec != null)
+                    )
+                    val padPtsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / audioThreadSampleRate
+                    if (!queuePcmChunk(silenceBuf, AUDIO_CHUNK_BYTES, padPtsUs)) break
+                }
+            }
 
             runCatching {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -708,6 +766,10 @@ class ScreenCastRecordService : Service() {
                     val read = primaryRec.read(pcmBuf, 0, pcmBuf.size)
                     if (read > 1 && !isPaused.get()) {
                         val alignedRead = read and 1.inv()
+
+                        // Catch up smoothly if AudioPlaybackCapture stalled during silence or app launch
+                        syncWithWallClockIfBehind(maxChunks = 240)
+
                         val micBytes = if (usingPlaybackPrimary && micRec != null) {
                             micRingBuffer.read(mixMicBuf, alignedRead)
                         } else {
@@ -723,32 +785,24 @@ class ScreenCastRecordService : Service() {
                             hasMicAudio = (micRec != null)
                         )
 
-                        // Drain encoded packets first so an input buffer is ready without drops
-                        drainAudioEncoder(endOfStream = false)
-
-                        val inIdx = aEncoder.dequeueInputBuffer(15_000)
-                        if (inIdx >= 0) {
-                            val inBuf = aEncoder.getInputBuffer(inIdx)
-                            if (inBuf != null) {
-                                inBuf.clear()
-                                val toWrite = alignedRead.coerceAtMost(inBuf.remaining())
-                                inBuf.put(pcmBuf, 0, toWrite)
-                                val ptsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / actualAudioSampleRate
-                                totalSamplesEncoded += (toWrite / 2)
-                                aEncoder.queueInputBuffer(inIdx, 0, toWrite, ptsUs, 0)
-                            }
-                        }
+                        val ptsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / audioThreadSampleRate
+                        queuePcmChunk(pcmBuf, alignedRead, ptsUs)
                     } else if (read < 0) {
                         Thread.sleep(15)
                     }
                     drainAudioEncoder(endOfStream = false)
                 }
 
+                // Pad any final trailing gap before EOS so audio and video durations match closely
+                if (!isPaused.get()) {
+                    syncWithWallClockIfBehind(maxChunks = 24)
+                }
+
                 // Signal audio EOS
                 drainAudioEncoder(endOfStream = false)
                 val eosIdx = aEncoder.dequeueInputBuffer(15_000)
                 if (eosIdx >= 0) {
-                    val eosPtsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / actualAudioSampleRate
+                    val eosPtsUs = basePtsOffsetUs + (totalSamplesEncoded * 1_000_000L) / audioThreadSampleRate
                     aEncoder.queueInputBuffer(
                         eosIdx,
                         0,
@@ -1365,7 +1419,7 @@ class ScreenCastRecordService : Service() {
         private const val NOTIF_ID_SAVED = 1002
         private const val AUDIO_CHUNK_BYTES = 2048 // 1024 mono 16-bit samples = 1 AAC-LC frame
         private const val AUDIO_BITRATE = 192_000
-        private const val MAX_PENDING_SAMPLES = 240
+        private const val MAX_PENDING_SAMPLES = 1024
 
         const val ACTION_START = "com.streamcast.recorder.START"
         const val ACTION_PAUSE = "com.streamcast.recorder.PAUSE"

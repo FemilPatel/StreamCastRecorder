@@ -386,6 +386,24 @@ class AudioMixerProcessor(sampleRate: Int = 48000) {
 
     companion object {
         /**
+         * Computes how many fixed-size PCM chunks audio has fallen behind the wall-clock
+         * video timeline beyond [toleranceUs], so dropped encoder buffers or silent
+         * AudioPlaybackCapture stalls never pull audio ahead of video.
+         */
+        internal fun computeSyncPadChunks(
+            wallElapsedUs: Long,
+            encodedEndUs: Long,
+            chunkDurationUs: Long,
+            toleranceUs: Long = 60_000L,
+            maxChunksPerStep: Int = 240
+        ): Int {
+            if (chunkDurationUs <= 0L) return 0
+            val driftUs = wallElapsedUs - encodedEndUs
+            if (driftUs <= toleranceUs) return 0
+            return (driftUs / chunkDurationUs).toInt().coerceIn(0, maxChunksPerStep)
+        }
+
+        /**
          * Soft-knee limiter helper: linear up to 80% full-scale (~26,214),
          * then smoothly compresses peaks with tanh up to +-32,767 so audio never hard-wraps.
          */

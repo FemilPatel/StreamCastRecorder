@@ -337,4 +337,38 @@ class StreamCastUnitTests {
         assertEquals(0L, RecorderStateHolder.status.value.elapsedSeconds)
         assertEquals(null, RecorderStateHolder.status.value.errorMessage)
     }
+
+    @Test
+    fun audioSync_computeSyncPadChunks_ignoresNormalJitterAndCatchesLargeDrift() {
+        val chunkDurUs = 21_333L
+
+        // Within 60ms tolerance -> no padding injected
+        assertEquals(
+            0,
+            AudioMixerProcessor.computeSyncPadChunks(
+                wallElapsedUs = 1_040_000L,
+                encodedEndUs = 1_000_000L,
+                chunkDurationUs = chunkDurUs
+            )
+        )
+
+        // 4.0s AudioPlaybackCapture silence stall -> ~187 pad chunks to lock back onto video clock
+        val pad = AudioMixerProcessor.computeSyncPadChunks(
+            wallElapsedUs = 5_000_000L,
+            encodedEndUs = 1_000_000L,
+            chunkDurationUs = chunkDurUs
+        )
+        assertEquals(187, pad)
+
+        // Respects maxChunksPerStep cap
+        assertEquals(
+            24,
+            AudioMixerProcessor.computeSyncPadChunks(
+                wallElapsedUs = 10_000_000L,
+                encodedEndUs = 0L,
+                chunkDurationUs = chunkDurUs,
+                maxChunksPerStep = 24
+            )
+        )
+    }
 }
